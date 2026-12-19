@@ -1,12 +1,12 @@
 # Runner-Up Stack: `llama.cpp` Ampere (`sm86-opt`)
 
 While **ExLlamaV3 + TabbyAPI** is the all-around winner (2x faster prefill,
-lower VRAM, stricter 6/6 Sybil pass, easy 1M headroom), **`llama.cpp` with our
+lower VRAM, cleaner tool-calling pass rate, easy 1M headroom), **`llama.cpp` with our
 Ampere `sm86-opt` patch** is a strong alternative if your primary goal is:
 
 - Lowest time-to-first-token (**111.5 ms** vs 236 ms)
-- Fastest short-context burst decode (**169.6 tok/s** Sybil full avg, **109.9
-  tok/s** `bench.py` c1 best, **161.9 tok/s** on code)
+- Strong short-context burst decode (**169.6 tok/s** long-form burst avg,
+  **161.9 tok/s** on code, **109.9 tok/s** mixed-prompt median)
 - Fastest cold server startup (**2.5–5 s** vs 9–10 s)
 - Zero Python runtime dependency (pure C++/CUDA binary)
 

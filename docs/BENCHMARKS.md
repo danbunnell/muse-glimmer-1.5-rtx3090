@@ -15,17 +15,17 @@ VRAM cap). Raw JSON receipts are preserved in [`../receipts/`](../receipts/).
 
 ## 2. Tested Engine & Quantization Matrix (512K & 1M)
 
-| Variant | Engine & Stack | Target + Draft Weights | Context | Peak VRAM | Sybil 30s tok/s | Sybil Full Avg tok/s | `bench.py` c1 Median | Prefill 32K | Cold Prefill 352K | Vision | Sybil Gates |
+| Variant | Engine & Stack | Target + Draft Weights | Context | Peak VRAM | Step Time | Sustained Long-Form tok/s | Mixed-Prompt Median | Prefill (32K / 53K) | Cold Prefill 352K | Vision | Functional Checks |
 |---|---|---|---|---|---|---|---|---|---|---|---|
-| **33-exl3-opt-4bpw-aktor-512k (Patched `sm_86` Winner)** | ExLlamaV3 `1.7.4` + `exllamav3-sm86-reg-m16.patch` + TabbyAPI (cu130) | Honkware `4.0bpw` + Aktor `4.0bpw-mixed` DFlash-2 | **512K** | **18.63 GiB** | **27.64 ms/step** (+16.7% vs stock) | **138.8** (15K-tok run) | — | ~3,000+ | **1,193** (+20.3%) | Yes (`1.55s`, 0 idle VRAM) | **6/6 PASS** |
-| **31-exl3-4bpw-aktor-512k (Stock Wheel Winner)** | ExLlamaV3 `1.7.4` + TabbyAPI (cu128 wheel) | Honkware `4.0bpw` + Aktor `4.0bpw-mixed` DFlash-2 | **512K** | **18.65 GiB** | **134.4** (`32.26 ms/step`) | **151.5** | 70.4 | **2,967** | **992** | Yes (`1.53s`, 0 idle VRAM) | **6/6 PASS** |
-| **32-exl3-4bpw-aktor-1m (1M Winner)** | ExLlamaV3 `1.7.4` + TabbyAPI | Honkware `4.0bpw` + Aktor `4.0bpw-mixed` DFlash-2 | **1M** (`1,049,600`) | **20.43 GiB** | ~130–134 | ~150 | 68.8 | **2,953** | **970** (@500K) | Yes (0 idle VRAM) | 3/3 needles @ 500K & 908K |
-| `13-exl3-4bpw-512k` | ExLlamaV3 `1.7.4` + TabbyAPI | Honkware `4.0bpw` + SharkQuant `5.0bpw` DFlash-2 | 512K | 18.65 GiB | 127.0 | 145.7 | 69.8 | 2,977 | 996 | Yes | 6/6 PASS |
-| `12e-exl3-nodraft` | ExLlamaV3 `1.7.4` + TabbyAPI | Honkware `4.0bpw` (no draft) | 512K | 15.72 GiB | — | — | 50.8 | 2,853 | — | Yes | — |
-| `30-exl3-3bpw-aktor-512k` | ExLlamaV3 `1.7.4` + TabbyAPI | Aktor `3.0bpw` + Aktor `4.0bpw-mixed` DFlash-2 | 512K | 14.30 GiB | 91.4 | 148.3 | — | ~2,950 | — | Yes (BF16) | Slower at `M=16` (`27.9ms` vs `26.0ms`) |
-| **21-llama-sm86opt-qad-512k (Runner-Up)** | `llama.cpp` `b13499 + PR #35154 + sm86-opt` | Meta QAD `INT4-Q4_K` + `dflash-INT4-Q4_K` + CPU `mmproj` | 512K | 19.63 GiB | 126.5 | **169.6** | **109.9** (101.0 avg) | 1,554 | 741 | Yes (`3.23s`, 0 VRAM) | 5/6 (stochastic tool-code refusal) |
-| `20-llama-meta-qad-512k` | `llama.cpp` `b13499 + PR #35154` (stock) | Meta QAD `INT4-Q4_K` + `dflash-INT4-Q4_K` | 512K | 19.63 GiB | — | — | 97.8 | 1,565 | — | Yes | — |
-| `01-muse-c1-noprefix-512k` | `muse-inference` (stock PyTorch/vLLM-derived) | Meta `INT4-Q4` + DFlash-2 | 128K–262K | OOM @ 262K | 112.1 (128K) | — | — | ~1,300 | OOM | No CUDA vision | Fails 262K+ (2x KV pool realloc) |
+| **33-exl3-opt-4bpw-aktor-512k (Patched `sm_86` Winner)** | ExLlamaV3 `1.7.4` + `exllamav3-sm86-reg-m16.patch` + TabbyAPI (cu130) | Honkware `4.0bpw` + Aktor `4.0bpw-mixed` DFlash-2 | **512K** | **18.63 GiB** | **`27.1–27.7 ms`** (+16.7%) | **138.8** (15K-tok run) | **72–101** prose / **203–220** code | **2,685** (@53K) | **1,193** (+20.3%) | Yes (`1.55s`, 0 idle VRAM) | **6/6 PASS** (chat/reason/tools/ctx/speed) |
+| **31-exl3-4bpw-aktor-512k (Stock Wheel Winner)** | ExLlamaV3 `1.7.4` + TabbyAPI (cu128 wheel) | Honkware `4.0bpw` + Aktor `4.0bpw-mixed` DFlash-2 | **512K** | **18.65 GiB** | `30.8–32.4 ms` | **134.4** (30s) / **151.5** (full) | 70.4 (`173–198` direct code) | **2,967** (32K) / **2,711** (53K) | **992** | Yes (`1.53s`, 0 idle VRAM) | **6/6 PASS** |
+| **32-exl3-4bpw-aktor-1m (1M Winner)** | ExLlamaV3 `1.7.4` + TabbyAPI | Honkware `4.0bpw` + Aktor `4.0bpw-mixed` DFlash-2 | **1M** (`1,049,600`) | **20.43 GiB** | `32.4 ms` (stock) | ~130–150 | 68.8 | **2,953** (32K) | **970** (@500K) | Yes (0 idle VRAM) | 3/3 needles @ 500K & 908K |
+| `13-exl3-4bpw-512k` | ExLlamaV3 `1.7.4` + TabbyAPI | Honkware `4.0bpw` + SharkQuant `5.0bpw` DFlash-2 | 512K | 18.65 GiB | ~32.5 ms | 127.0 (30s) / 145.7 (full) | 69.8 | 2,977 (32K) | 996 | Yes | 6/6 PASS |
+| `12e-exl3-nodraft` | ExLlamaV3 `1.7.4` + TabbyAPI | Honkware `4.0bpw` (no draft) | 512K | 15.72 GiB | 19.0 ms (`M=1`) | — | 50.8 | 2,853 (32K) | — | Yes | — |
+| `30-exl3-3bpw-aktor-512k` | ExLlamaV3 `1.7.4` + TabbyAPI | Aktor `3.0bpw` + Aktor `4.0bpw-mixed` DFlash-2 | 512K | 14.30 GiB | `34.0 ms` (`28.8 ms` patched) | 91.4 (30s) / 148.3 (full) | Up to `253.5` code (patched) | ~2,950 (32K) | — | Yes (BF16) | Slower at `M=16` than 4.0 bpw |
+| **21-llama-sm86opt-qad-512k (Runner-Up)** | `llama.cpp` `b13499 + PR #35154 + sm86-opt` | Meta QAD `INT4-Q4_K` + `dflash-INT4-Q4_K` + CPU `mmproj` | 512K | 19.63 GiB | `32.4 ms` | 126.5 (30s) / **169.6** (full) | **109.9** (101.0 avg) | 1,554 (32K) | 741 | Yes (`3.23s`, 0 VRAM) | 5/6 (stochastic tool-code refusal) |
+| `20-llama-meta-qad-512k` | `llama.cpp` `b13499 + PR #35154` (stock) | Meta QAD `INT4-Q4_K` + `dflash-INT4-Q4_K` | 512K | 19.63 GiB | ~34.0 ms | — | 97.8 | 1,565 (32K) | — | Yes | — |
+| `01-muse-c1-noprefix-512k` | `muse-inference` (stock PyTorch/vLLM-derived) | Meta `INT4-Q4` + DFlash-2 | 128K–262K | OOM @ 262K | — | 112.1 (128K) | — | ~1,300 | OOM | No CUDA vision | Fails 262K+ (2x KV pool realloc) |
 
 ### Direct ExLlamaV3 Timing Breakdown (`31-exl3-4bpw-aktor-dflash-512k`)
 
@@ -47,8 +47,9 @@ Compare with `3.0 bpw` (`9.83 GiB` weights) on unmodified ExLlamaV3 `1.7.4`:
 
 All measurements below used interleaved `C → A → C` controls (`EXL3_REG_M16=0`,
 `1`, `0`) with full CUDA graph capture + replay on the same CUDA 13.0 build of
-`turboderp-org/exllamav3@v1.7.4` (receipt:
-[`../receipts/33-exl3-opt-4bpw-aktor-dflash-512k-sybil.json`](../receipts/33-exl3-opt-4bpw-aktor-dflash-512k-sybil.json)):
+`turboderp-org/exllamav3@v1.7.4` (receipts:
+[`../receipts/33-exl3-opt-4bpw-aktor-dflash-512k-eval.json`](../receipts/33-exl3-opt-4bpw-aktor-dflash-512k-eval.json),
+[`../receipts/34-exl3-opt-code-prose-bench.json`](../receipts/34-exl3-opt-code-prose-bench.json)):
 
 | Iteration | Optimization | `4.0 bpw` Direct (`ms/iter`) | `3.0 bpw` Direct (`ms/iter`) | Notes |
 |---|---|---|---|---|
@@ -58,7 +59,19 @@ All measurements below used interleaved `C → A → C` controls (`EXL3_REG_M16=
 | Iter 2 (diagnosed) | Fused 5-kernel `BC_GatedMLP` with `W4T4 ks=3` | `30.15 ms` (+0.70 ms vs Iter 1) | — | `ks=3` caused wave tail + 7.7 MB partial traffic |
 | Iter 3 | Tuned `W4T4 ks=2` fused `gate+up` (`763 GB/s`) + `W2T4 ks=12` `down` + sliced `Q+K+V+G` (`W2T4 ks=8`, `572 GB/s`, 3 vs 12 kernels) | `28.06 ms` (-3.53 ms) | `29.36 ms` (-4.68 ms) | All 52 target layers accelerated |
 | **Iter 4 (Final)** | **+ 6-bit direct-epilogue `lm_head` (`757 GB/s`, zero partials) + 3.5-bit draft `reg_m16` kernels** | **`27.24 ms` (-4.35 ms, +16.0%)** | **`28.76 ms` (-5.28 ms, +18.4%)** | **`16/16` exact greedy logit match (`rel_l2 = 0.00275`); `253.5 tok/s` on `3.0 bpw` code** |
-| TabbyAPI 512K (`temp=0` HTTP) | Deterministic `C → A → C` over live TabbyAPI `/v1/chat/completions` | `32.15 / 32.38 ms` → **`27.64 ms` (-4.62 ms, +16.7%)** | — | 6/6 Sybil PASS, Vision `1.55s`, 352K prefill `992 → 1,193 tok/s` (+20.3%) |
+| TabbyAPI 512K (`temp=0` HTTP) | Deterministic `C → A → C` over live TabbyAPI `/v1/chat/completions` | `32.4 ms` → **`27.7 ms` (-4.7 ms, +16.8%)** | — | 6/6 checks PASS, Vision `1.55s`, 53K prefill `2,685 tok/s`, 352K prefill `992 → 1,193 tok/s` (+20.3%) |
+
+### Prose vs. Code Decode Breakdown (`4.0 bpw`, Stock vs. `sm_86` Patch)
+
+| Benchmark Harness | Prompt | Stock (`EXL3_REG_M16=0`) | Patched (`EXL3_REG_M16=1`) | Gain |
+|---|---|---|---|---|
+| Direct ExLlamaV3 (native template, no thinking) | Python LRU Cache + tests (`512` tok) | `198.0 tok/s` (`30.78 ms/step`, `ml=6.10`) | **`219.8 tok/s`** (`27.09 ms/step`, `ml=5.95`) | **+11.0%** |
+| Direct ExLlamaV3 (native template, no thinking) | OpenAPI 3.1 YAML (`512` tok) | `173.2 tok/s` (`30.79 ms/step`, `ml=5.33`) | **`202.7 tok/s`** (`27.16 ms/step`, `ml=5.51`) | **+17.0%** |
+| Direct ExLlamaV3 (native template, no thinking) | Technical Prose (`512` tok) | `53.8 tok/s` (`31.19 ms/step`, `ml=1.68`) | **`69.7 tok/s`** (`27.30 ms/step`, `ml=1.90`) | **+29.6%** |
+| Live TabbyAPI 512K HTTP (default reasoning, `temp=0`) | Python LRU Cache (`768` tok) | `84.4 tok/s` (`32.38 ms/step`, `ml=2.73`) | **`95.5 tok/s`** (`27.72 ms/step`, `ml=2.65`) | **+13.2%** |
+| Live TabbyAPI 512K HTTP (default reasoning, `temp=0`) | OpenAPI 3.1 YAML (`768` tok) | `96.7 tok/s` (`32.41 ms/step`, `ml=3.13`) | **`113.2 tok/s`** (`27.79 ms/step`, `ml=3.15`) | **+17.1%** |
+| Live TabbyAPI 512K HTTP (default reasoning, `temp=0`) | Technical Prose (`768` tok) | `61.0 tok/s` (`32.42 ms/step`, `ml=1.98`) | **`71.7 tok/s`** (`27.77 ms/step`, `ml=1.99`) | **+17.5%** |
+| Live TabbyAPI 512K HTTP (default reasoning, `temp=0`) | Long Essay (`768` tok) | `89.5 tok/s` (`32.50 ms/step`, `ml=2.91`) | **`101.2 tok/s`** (`27.80 ms/step`, `ml=2.81`) | **+13.1%** |
 
 ## 3. Full 1M Context Depth & Needle Verification (`32-exl3-4bpw-aktor-dflash-1m`)
 

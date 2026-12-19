@@ -32,7 +32,6 @@ responsible for complying with each upstream license and usage policy:
 | ExLlamaV3 inference engine | [turboderp-org/exllamav3](https://github.com/turboderp-org/exllamav3) | MIT |
 | TabbyAPI OpenAI server | [theroyallab/tabbyAPI](https://github.com/theroyallab/tabbyAPI) | MIT |
 | `llama.cpp` inference engine (runner-up) | [ggml-org/llama.cpp](https://github.com/ggml-org/llama.cpp) | MIT |
-| Sybil benchmark & registry harness | [sybil-solutions/local-ai-registry](https://github.com/sybil-solutions/local-ai-registry) | MIT |
 
 Any patch files in [`patches/`](./patches/) targeting `llama.cpp` or `ExLlamaV3`
 are also available under the MIT license for full compatibility with upstream.

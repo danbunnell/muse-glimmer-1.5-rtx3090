@@ -3,7 +3,6 @@
   "endpoint": "http://127.0.0.1:8000",
   "ctx_target": 131072,
   "wall_s": 0.01,
-  "passed_strict_sybil": false,
   "proof": {
     "gates": "load",
     "tps": 0,
@@ -27,5 +26,6 @@
     "max_temp_c": 72,
     "max_power_w": 394.97,
     "samples": 1
-  }
+  },
+  "passed_all_checks": false
 }

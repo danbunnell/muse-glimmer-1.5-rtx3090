@@ -1,0 +1,129 @@
+{
+  "hardware": "NVIDIA RTX 3090 24 GB (sm_86, 420W stock cap, headless Linux)",
+  "model": "Honkware/Muse-Glimmer-1.5-30B-exl3-4.0bpw@f489f0bd09682c0f7e3ed1814b4c53614511227d",
+  "draft": "aktor-lab/Muse-Glimmer-1.5-30B-assistant-EXL3-4.0bpw-mixed@8412b274ab5db8d7e8ef2603a87ad240fed26adb",
+  "direct_native_template_no_thinking": {
+    "stock_EXL3_REG_M16_0": {
+      "code_lru": {
+        "tps": 198.0,
+        "ms_step": 30.78,
+        "mean_len": 6.1,
+        "toks": 512
+      },
+      "code_api": {
+        "tps": 173.2,
+        "ms_step": 30.79,
+        "mean_len": 5.33,
+        "toks": 512
+      },
+      "prose_tech": {
+        "tps": 53.8,
+        "ms_step": 31.19,
+        "mean_len": 1.68,
+        "toks": 512
+      },
+      "prose_story": {
+        "tps": 51.6,
+        "ms_step": 31.47,
+        "mean_len": 1.63,
+        "toks": 512
+      }
+    },
+    "patched_EXL3_REG_M16_1": {
+      "code_lru": {
+        "tps": 219.8,
+        "ms_step": 27.09,
+        "mean_len": 5.95,
+        "toks": 512
+      },
+      "code_api": {
+        "tps": 202.7,
+        "ms_step": 27.16,
+        "mean_len": 5.51,
+        "toks": 512
+      },
+      "prose_tech": {
+        "tps": 69.7,
+        "ms_step": 27.3,
+        "mean_len": 1.9,
+        "toks": 512
+      },
+      "prose_story": {
+        "tps": 61.4,
+        "ms_step": 27.32,
+        "mean_len": 1.68,
+        "toks": 512
+      }
+    }
+  },
+  "tabbyapi_512k_http_reasoning_temp0": {
+    "stock_EXL3_REG_M16_0": {
+      "mode": 0,
+      "prefill_32k": {
+        "prompt_tokens": 52919,
+        "prompt_tps": 2711.0,
+        "wall_s": 19.77
+      },
+      "cases": {
+        "code_lru": {
+          "tps": 84.4,
+          "ms_step": 32.38,
+          "mean_len": 2.73,
+          "toks": 768
+        },
+        "code_api": {
+          "tps": 96.7,
+          "ms_step": 32.41,
+          "mean_len": 3.13,
+          "toks": 768
+        },
+        "prose_tech": {
+          "tps": 61.0,
+          "ms_step": 32.42,
+          "mean_len": 1.98,
+          "toks": 768
+        },
+        "prose_essay": {
+          "tps": 89.5,
+          "ms_step": 32.5,
+          "mean_len": 2.91,
+          "toks": 768
+        }
+      }
+    },
+    "patched_EXL3_REG_M16_1": {
+      "mode": 1,
+      "prefill_32k": {
+        "prompt_tokens": 52919,
+        "prompt_tps": 2684.9,
+        "wall_s": 19.93
+      },
+      "cases": {
+        "code_lru": {
+          "tps": 95.5,
+          "ms_step": 27.72,
+          "mean_len": 2.65,
+          "toks": 768
+        },
+        "code_api": {
+          "tps": 113.2,
+          "ms_step": 27.79,
+          "mean_len": 3.15,
+          "toks": 768
+        },
+        "prose_tech": {
+          "tps": 71.7,
+          "ms_step": 27.77,
+          "mean_len": 1.99,
+          "toks": 768
+        },
+        "prose_essay": {
+          "tps": 101.2,
+          "ms_step": 27.8,
+          "mean_len": 2.81,
+          "toks": 768
+        }
+      }
+    }
+  }
+}

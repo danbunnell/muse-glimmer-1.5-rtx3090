@@ -3,7 +3,6 @@
   "endpoint": "http://127.0.0.1:8000",
   "ctx_target": 524288,
   "wall_s": 427.84,
-  "passed_strict_sybil": true,
   "proof": {
     "gates": "load chat reasoning tools context speed",
     "tps": 134.4,
@@ -71,5 +70,6 @@
     "max_temp_c": 82,
     "max_power_w": 419.15,
     "samples": 422
-  }
+  },
+  "passed_all_checks": true
 }

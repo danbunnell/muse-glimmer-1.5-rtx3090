@@ -1,14 +1,13 @@
 {
-  "label": "33-exl3-opt-4bpw-aktor-dflash-512k",
-  "endpoint": "http://127.0.0.1:30510",
+  "label": "13-exl3-4bpw-512k-q4-c4096-dflash-vision",
+  "endpoint": "http://127.0.0.1:8000",
   "ctx_target": 524288,
-  "wall_s": 413.48,
-  "passed_strict_sybil": true,
+  "wall_s": 418.75,
   "proof": {
     "gates": "load chat reasoning tools context speed",
-    "tps": 105.5,
-    "prefill": 1193,
-    "served": "aktor-assistant-4.0bpw-mixed"
+    "tps": 95.6,
+    "prefill": 1005,
+    "served": "Muse-Glimmer-1.5-30B-assistant-EXL3-5.0bpw"
   },
   "evidence": {
     "ok": {
@@ -25,13 +24,13 @@
       "finish": "stop"
     },
     "reasoning": {
-      "thinking_chars": 708,
+      "thinking_chars": 851,
       "content": "130"
     },
     "tools": {
       "call": [
         {
-          "id": "call_405a438705ee45e9a4972e9c",
+          "id": "call_ccf24a85496049c4a557735c",
           "function": {
             "name": "get_weather",
             "arguments": "{\"city\": \"Paris\"}"
@@ -40,36 +39,37 @@
           "index": 0
         }
       ],
-      "reply": "In Paris right now it's 17\u00b0C and overcast.\n\nCode: 3ad08a3a",
-      "code": "3ad08a3a",
+      "reply": "In Paris right now it's 17\u00b0C and overcast.\n\nCode: d85d0b78",
+      "code": "d85d0b78",
       "finish": "stop",
       "calls_again": 0,
-      "thinking_chars": 1912
+      "thinking_chars": 1741
     },
     "context": {
       "prompt_tokens": 351975,
-      "seconds": 295.1,
+      "seconds": 350.3,
       "content": "58213"
     },
     "speed": {
       "window_s": 30.0,
-      "tokens_in_window": 3165,
-      "tokens_total": 15154,
-      "seconds_total": 109.2,
+      "tokens_in_window": 2870,
+      "tokens_total": 6046,
+      "seconds_total": 54.9,
       "counted": "tokenizer",
       "accounting": "client tokens over the first 30 s after the first token; speculative drafts are not counted as accepted"
     },
     "prefill": {
-      "value": 1193,
+      "value": 1005,
       "source": "context gate: prompt tokens / the whole request's seconds (queue + prefill + the short answer), cold unique filler"
     }
   },
   "local_tokenizer_speed_audit": null,
   "gpu_telemetry": {
-    "peak_vram_mib": 19082,
-    "min_free_vram_mib": 5062,
+    "peak_vram_mib": 18772,
+    "min_free_vram_mib": 5372,
     "max_temp_c": 82,
-    "max_power_w": 419.19,
-    "samples": 407
-  }
+    "max_power_w": 419.3,
+    "samples": 413
+  },
+  "passed_all_checks": true
 }

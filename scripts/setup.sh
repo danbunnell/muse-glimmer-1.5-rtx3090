@@ -36,7 +36,7 @@ if [ ! -d tabbyAPI/.git ]; then
 fi
 git -C tabbyAPI fetch --quiet origin || true
 git -C tabbyAPI checkout --quiet "$TABBY_COMMIT"
-"${PIP_INSTALL[@]}" -r tabbyAPI/requirements.txt
+"${PIP_INSTALL[@]}" ./tabbyAPI
 
 if [ "$SKIP_DOWNLOAD" != "1" ]; then
   mkdir -p "$MODELS_DIR"

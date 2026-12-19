@@ -18,7 +18,7 @@ Ampere `sm86-opt` patch** is a strong alternative if your primary goal is:
    buffer instead of re-quantizing `src1` 2–3x per layer. Verified `21/21`
    exact parity in `test-backend-ops`.
 2. **Exact fast-path CPU logits pre-filter (`common/sampling.cpp`):** Avoids
-   sorting all 262K vocab entries on CPU when `top_k` / `top_p` / `min_p`
+   sorting all 202K vocab entries on CPU when `top_k` / `top_p` / `min_p`
    filters leave a tiny candidate set during speculative verification.
 
 ## Build Instructions

@@ -16,8 +16,8 @@
 
 | Role | Repo & Exact Revision | Size | License |
 |---|---|---|---|
-| Target (4.0 bpw EXL3 + 6-bit Vision) | `Honkware/Muse-Glimmer-1.5-30B-exl3-4.0bpw@f489f0bd09682c0f7e3ed1814b4c53614511227d` | ~14.7 GB | Apache-2.0 |
-| Draft (Calibrated 4.0 bpw mixed DFlash-2) | `aktor-lab/Muse-Glimmer-1.5-30B-assistant-EXL3-4.0bpw-mixed@8412b274ab5db8d7e8ef2603a87ad240fed26adb` | ~1.6 GB | Apache-2.0 |
+| Target (4.0 bpw EXL3 + 6-bit Vision) | `Honkware/Muse-Glimmer-1.5-30B-exl3-4.0bpw@f489f0bd09682c0f7e3ed1814b4c53614511227d` | 17.78 GB | Apache-2.0 |
+| Draft (Calibrated 4.0 bpw mixed DFlash-2) | `aktor-lab/Muse-Glimmer-1.5-30B-assistant-EXL3-4.0bpw-mixed@8412b274ab5db8d7e8ef2603a87ad240fed26adb` | 1.71 GB | Apache-2.0 |
 | Optional Target Drop-In (BF16 Vision, +0.06% PPL delta) | `aktor-lab/Muse-Glimmer-1.5-30B-EXL3-4.0bpw@0212845141565f02b3e7f3a68ce8e451211fc76c` | ~15.1 GB | Apache-2.0 |
 
 ## 2. Manual / Custom Installation
@@ -36,8 +36,28 @@ uv pip install --python .venv/bin/python \
 
 git clone https://github.com/theroyallab/tabbyAPI.git
 git -C tabbyAPI checkout 993867f07e31d85599671e8bc3933ab3a0489fe5
-uv pip install --python .venv/bin/python -r tabbyAPI/requirements.txt
+uv pip install --python .venv/bin/python ./tabbyAPI
 ```
+
+### Optional: Building the Ampere `sm_86` `M<=16` Kernel Patch
+
+The default `./scripts/setup.sh` uses the prebuilt ExLlamaV3 `v1.7.4` wheel for
+fast, zero-compiler setup. To unlock an additional **+14% to +16% decode
+speedup** on `4.0 bpw` (and **+18% on `3.0 bpw`**) on RTX 3090 / Ampere
+(`sm_86`) with zero kernel/driver changes, build `exllamav3@v1.7.4` with
+[`../patches/exllamav3-sm86-reg-m16.patch`](../patches/exllamav3-sm86-reg-m16.patch)
+(requires CUDA 12.8+ / 13.0 toolkit and GCC 13):
+
+```bash
+git clone --branch v1.7.4 --depth 1 https://github.com/turboderp-org/exllamav3.git exllamav3-opt
+git -C exllamav3-opt apply ../patches/exllamav3-sm86-reg-m16.patch
+TORCH_CUDA_ARCH_LIST="8.6" MAX_JOBS=16 \
+  .venv/bin/python -m pip install --no-build-isolation --no-deps ./exllamav3-opt
+```
+
+The optimized `sm_86` kernels are enabled by default on Ampere (`EXL3_REG_M16=1`)
+and can be toggled off at runtime with `EXL3_REG_M16=0` for A/B verification.
+All other GPU architectures automatically fall through to stock ExLlamaV3 paths.
 
 Download the pinned snapshots into `./models/`:
 

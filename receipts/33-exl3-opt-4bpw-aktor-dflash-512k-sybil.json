@@ -1,0 +1,75 @@
+{
+  "label": "33-exl3-opt-4bpw-aktor-dflash-512k",
+  "endpoint": "http://127.0.0.1:30510",
+  "ctx_target": 524288,
+  "wall_s": 413.48,
+  "passed_strict_sybil": true,
+  "proof": {
+    "gates": "load chat reasoning tools context speed",
+    "tps": 105.5,
+    "prefill": 1193,
+    "served": "aktor-assistant-4.0bpw-mixed"
+  },
+  "evidence": {
+    "ok": {
+      "load": true,
+      "chat": true,
+      "reasoning": true,
+      "tools": true,
+      "context": true,
+      "speed": true
+    },
+    "spec": null,
+    "chat": {
+      "content": "red, blue, yellow",
+      "finish": "stop"
+    },
+    "reasoning": {
+      "thinking_chars": 708,
+      "content": "130"
+    },
+    "tools": {
+      "call": [
+        {
+          "id": "call_405a438705ee45e9a4972e9c",
+          "function": {
+            "name": "get_weather",
+            "arguments": "{\"city\": \"Paris\"}"
+          },
+          "type": "function",
+          "index": 0
+        }
+      ],
+      "reply": "In Paris right now it's 17\u00b0C and overcast.\n\nCode: 3ad08a3a",
+      "code": "3ad08a3a",
+      "finish": "stop",
+      "calls_again": 0,
+      "thinking_chars": 1912
+    },
+    "context": {
+      "prompt_tokens": 351975,
+      "seconds": 295.1,
+      "content": "58213"
+    },
+    "speed": {
+      "window_s": 30.0,
+      "tokens_in_window": 3165,
+      "tokens_total": 15154,
+      "seconds_total": 109.2,
+      "counted": "tokenizer",
+      "accounting": "client tokens over the first 30 s after the first token; speculative drafts are not counted as accepted"
+    },
+    "prefill": {
+      "value": 1193,
+      "source": "context gate: prompt tokens / the whole request's seconds (queue + prefill + the short answer), cold unique filler"
+    }
+  },
+  "local_tokenizer_speed_audit": null,
+  "gpu_telemetry": {
+    "peak_vram_mib": 19082,
+    "min_free_vram_mib": 5062,
+    "max_temp_c": 82,
+    "max_power_w": 419.19,
+    "samples": 407
+  }
+}

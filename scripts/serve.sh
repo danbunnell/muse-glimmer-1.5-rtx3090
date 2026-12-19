@@ -58,6 +58,11 @@ logging:
   log_requests: false
 EOF
 
+# Runtime optimization toggles (safely ignored by unpatched stock wheels)
+export EXL3_REG_M16="${EXL3_REG_M16:-1}"
+export EXL3_DFLASH2_RAW_HEAD="${EXL3_DFLASH2_RAW_HEAD:-1}"
+export EXL3_DFLASH2_TREE="${EXL3_DFLASH2_TREE:-16}"
+
 echo "==> Starting Muse Glimmer 1.5 (EXL3 4.0 bpw + DFlash-2, ${PROFILE}, ctx=${CTX}) on http://${HOST}:${PORT}"
 cd "$ROOT/tabbyAPI"
 exec "$ROOT/.venv/bin/python" start.py --config "$TMP_CFG"

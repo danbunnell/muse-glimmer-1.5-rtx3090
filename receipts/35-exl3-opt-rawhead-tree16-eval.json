@@ -1,0 +1,424 @@
+{
+  "hardware": "NVIDIA RTX 3090 24 GB (sm_86, 420W stock cap, headless Linux)",
+  "model": "Honkware/Muse-Glimmer-1.5-30B-exl3-4.0bpw@f489f0bd09682c0f7e3ed1814b4c53614511227d",
+  "draft": "aktor-lab/Muse-Glimmer-1.5-30B-assistant-EXL3-4.0bpw-mixed@8412b274ab5db8d7e8ef2603a87ad240fed26adb",
+  "stack": "ExLlamaV3 v1.7.4 + exllamav3-sm86-reg-m16-tree16.patch + TabbyAPI (512K Q4 KV)",
+  "control_reg_m16_only": {
+    "label": "control_prev",
+    "raw_head": 0,
+    "tree": 0,
+    "vram_idle_mib": 17784,
+    "http_default_xhigh": {
+      "code_lru": {
+        "tps": 83.7,
+        "ms_step": 27.54,
+        "mean_len": 2.31,
+        "toks": 768
+      },
+      "code_api": {
+        "tps": 93.3,
+        "ms_step": 27.71,
+        "mean_len": 2.59,
+        "toks": 768
+      },
+      "prose_tech": {
+        "tps": 64.7,
+        "ms_step": 27.65,
+        "mean_len": 1.79,
+        "toks": 768
+      },
+      "prose_essay": {
+        "tps": 68.1,
+        "ms_step": 27.71,
+        "mean_len": 1.89,
+        "toks": 768
+      }
+    },
+    "http_low_reasoning": {
+      "code_lru": {
+        "tps": 112.4,
+        "ms_step": 27.76,
+        "mean_len": 3.12,
+        "toks": 768
+      },
+      "code_api": {
+        "tps": 130.7,
+        "ms_step": 27.74,
+        "mean_len": 3.62,
+        "toks": 768
+      },
+      "prose_tech": {
+        "tps": 76.0,
+        "ms_step": 27.75,
+        "mean_len": 2.11,
+        "toks": 768
+      },
+      "prose_essay": {
+        "tps": 77.2,
+        "ms_step": 27.72,
+        "mean_len": 2.14,
+        "toks": 768
+      }
+    },
+    "humaneval_40": {
+      "passed": 39,
+      "total": 40,
+      "pass_at_1_pct": 97.5,
+      "total_toks": 10980,
+      "avg_tps": 179.6,
+      "per_problem": [
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        false
+      ]
+    },
+    "gsm8k_40": {
+      "correct": 40,
+      "total": 40,
+      "acc_pct": 100.0,
+      "total_toks": 8739,
+      "avg_tps": 166.0,
+      "per_problem": [
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true
+      ]
+    }
+  },
+  "patched_reg_m16_raw_head_tree16": {
+    "label": "new_tree16",
+    "raw_head": 1,
+    "tree": 16,
+    "vram_idle_mib": 17784,
+    "http_default_xhigh": {
+      "code_lru": {
+        "tps": 145.9,
+        "ms_step": 27.98,
+        "mean_len": 4.09,
+        "toks": 768
+      },
+      "code_api": {
+        "tps": 161.5,
+        "ms_step": 28.0,
+        "mean_len": 4.52,
+        "toks": 768
+      },
+      "prose_tech": {
+        "tps": 107.5,
+        "ms_step": 28.0,
+        "mean_len": 3.01,
+        "toks": 768
+      },
+      "prose_essay": {
+        "tps": 101.6,
+        "ms_step": 28.0,
+        "mean_len": 2.84,
+        "toks": 768
+      }
+    },
+    "http_low_reasoning": {
+      "code_lru": {
+        "tps": 181.1,
+        "ms_step": 28.08,
+        "mean_len": 5.09,
+        "toks": 768
+      },
+      "code_api": {
+        "tps": 210.2,
+        "ms_step": 28.08,
+        "mean_len": 5.91,
+        "toks": 768
+      },
+      "prose_tech": {
+        "tps": 126.3,
+        "ms_step": 28.02,
+        "mean_len": 3.54,
+        "toks": 768
+      },
+      "prose_essay": {
+        "tps": 122.3,
+        "ms_step": 28.04,
+        "mean_len": 3.43,
+        "toks": 768
+      }
+    },
+    "humaneval_40": {
+      "passed": 39,
+      "total": 40,
+      "pass_at_1_pct": 97.5,
+      "total_toks": 10229,
+      "avg_tps": 307.3,
+      "per_problem": [
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        false,
+        true,
+        true,
+        true
+      ]
+    },
+    "gsm8k_40": {
+      "correct": 40,
+      "total": 40,
+      "acc_pct": 100.0,
+      "total_toks": 8799,
+      "avg_tps": 285.5,
+      "per_problem": [
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true
+      ]
+    },
+    "prefill_53k": {
+      "ok": true,
+      "prompt_tokens": 56175,
+      "prompt_tps": 2626.2,
+      "wall_s": 21.68
+    },
+    "vision": {
+      "ok": true,
+      "vram_after_mib": 19174,
+      "output": {
+        "ok": true,
+        "wall_s": 1.09,
+        "usage": {
+          "prompt_tokens": 351,
+          "prompt_tokens_details": {
+            "cached_tokens": 0
+          },
+          "prompt_time": 0.25,
+          "prompt_tokens_per_sec": 1404.0,
+          "completion_tokens": 145,
+          "completion_tokens_details": {
+            "accepted_prediction_tokens": 120,
+            "rejected_prediction_tokens": 255
+          },
+          "completion_time": 0.7,
+          "completion_tokens_per_sec": 206.54,
+          "total_tokens": 496,
+          "total_time": 0.95
+        },
+        "reasoning_chars": 352,
+        "content": "At the top, on a light background, there are two shapes:\n\n* **Left:** A **red square**\n* **Right:** A **green circle**\n\nAt the bottom, in white text on a dark blue bar, the code is:\n\n**PORTAL-7391**"
+      }
+    },
+    "functional_and_stress_suite": {
+      "passed": true,
+      "checks": {
+        "load": true,
+        "chat": true,
+        "reasoning": true,
+        "tools": true,
+        "context": true,
+        "speed": true
+      },
+      "cold_needle_352k": {
+        "prompt_tokens": 351975,
+        "prefill_tps": 1148,
+        "seconds": 306.6,
+        "exact_recall": true
+      },
+      "sustained_long_form_temp_0_8": {
+        "decode_tps": 266.3,
+        "window_s": 29.3,
+        "tokens_generated": 7801,
+        "seconds_total": 29.5,
+        "accounting": "client tokens over the first 30 s after the first token; speculative drafts are not counted as accepted"
+      },
+      "multi_turn_tool_calling": {
+        "finish_reason": "stop",
+        "duplicate_calls": 0
+      },
+      "gpu_telemetry": {
+        "peak_vram_mib": 19190,
+        "min_free_vram_mib": 4954,
+        "max_temp_c": 82,
+        "max_power_w": 418.96
+      }
+    },
+    "direct_exllamav3_unmodified_no_thinking_512tok": {
+      "control_reg_m16_only": {
+        "code_lru": {
+          "tps": 175.5
+        },
+        "code_api": {
+          "tps": 101.6
+        },
+        "prose_tech": {
+          "tps": 62.4
+        },
+        "prose_story": {
+          "tps": 57.3
+        }
+      },
+      "patched_reg_m16_raw_head_tree16": {
+        "code_lru": {
+          "tps": 289.6
+        },
+        "code_api": {
+          "tps": 172.9
+        },
+        "prose_tech": {
+          "tps": 116.9
+        },
+        "prose_story": {
+          "tps": 103.6
+        }
+      }
+    }
+  },
+  "quality_parity_summary": {
+    "humaneval_40_control": "39/40",
+    "humaneval_40_new": "39/40",
+    "humaneval_40_exact_agreement": "38/40",
+    "gsm8k_40_control": "40/40",
+    "gsm8k_40_new": "40/40",
+    "gsm8k_40_exact_agreement": "40/40",
+    "gpu_vram_final_mib": 98
+  }
+}

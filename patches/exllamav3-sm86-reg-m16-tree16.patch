@@ -1,0 +1,3494 @@
+diff --git c/exllamav3/architecture/dflash2.py w/exllamav3/architecture/dflash2.py
+index 84d577c..b293271 100644
+--- c/exllamav3/architecture/dflash2.py
++++ w/exllamav3/architecture/dflash2.py
+@@ -380,6 +380,24 @@ class DFlash2Model(Model):
+         lm = target.modules[target.logit_layer_idx]
+         sh = getattr(lm, "sparse_head", None)
+         flag = params.get("sparse_head") if sh is not None else None
++        # Muse Glimmer 1.5 and similar targets bake pre_scale (e.g. 0.196116) and softcap (20.0) into
++        # target.lm_head, whereas DFlash2's CandidateSelector was trained on raw unscaled nn.Linear logits.
++        # When the draft config did not declare its own output_multiplier/softcap, bypass target pre_scale
++        # and softcap so the pairwise term is not 5x over-weighted.
++        import os as _os
++        raw_unscaled = (
++            _os.environ.get("EXL3_DFLASH2_RAW_HEAD", "1") != "0"
++            and self.config.output_multiplier == 1.0
++            and cap == 0.0
++            and (getattr(lm, "pre_scale", 1.0) != 1.0 or getattr(lm, "softcap", 0.0) != 0.0)
++        )
++        if raw_unscaled:
++            head_params = {"head_raw_logits": True, "head_raw_unscaled": True}
++            raw = True
++        tree_size = int(params.get("dflash2_tree_size", 0))
++        want_tree = tree_size == 16 and state.shape[0] == 1 and state.shape[1] == 16
++        tree_temp = float(params.get("dflash2_tree_temp", 1.65 if raw_unscaled else 0.35))
++        tree_spine = bool(params.get("dflash2_tree_spine", False))
+         # A subset smaller than the selector's top-k would hand it empty candidate slots: dense until it grows
+         if flag is True and sh.ready and sh.n_active >= self.selector.top_k:
+             # Draft-only sparse vocabulary subset: its top-k candidates go through the same selector walk
+@@ -389,6 +407,16 @@ class DFlash2Model(Model):
+                 head_softcap = not raw, vocab_size = vocab_size,
+             )
+             if cands.shape[-1] == self.selector.top_k:
++                if want_tree:
++                    out, t_parent, t_depth, t_meta = self.selector.tree16_candidates(
++                        to_device(state[:, 1:], dev), to_device(unary, dev), to_device(cands, dev), anchor,
++                        temp_scale = tree_temp, tree_size = tree_size, force_spine = tree_spine,
++                    )
++                    params["dflash2_tree_parent"] = t_parent
++                    params["dflash2_tree_depth"] = t_depth
++                    params["dflash2_tree_meta"] = t_meta
++                    params["dflash2_tree_n"] = tree_size
++                    return out
+                 out, confidence = self.selector.walk_candidates(
+                     to_device(state[:, 1:], dev), to_device(unary, dev), to_device(cands, dev), anchor,
+                     return_confidence = export_conf,
+@@ -403,6 +431,21 @@ class DFlash2Model(Model):
+             full_ids = torch.argmax(logits[:, 1:, :vocab_size], dim = -1)
+             sparse_ids, _ = sh.argmax(lm.prepare_for_device(state[:, 1:].half(), params))
+             sh.record_probe(full_ids, sparse_ids)
++        if want_tree:
++            out, t_parent, t_depth, t_meta = self.selector.tree16_block(
++                to_device(state[:, 1:], dev), to_device(logits[:, 1:], dev), anchor,
++                temp_scale = tree_temp,
++                vocab_size = vocab_size,
++                scale = self.config.output_multiplier,
++                softcap = topk_cap,
++                tree_size = tree_size,
++                force_spine = tree_spine,
++            )
++            params["dflash2_tree_parent"] = t_parent
++            params["dflash2_tree_depth"] = t_depth
++            params["dflash2_tree_meta"] = t_meta
++            params["dflash2_tree_n"] = tree_size
++            return out
+         # [anchor, path...] and [0, score...] straight from the selector, in the block layout
+         # the generator consumes. The head's padded width, the output multiplier and the
+         # softcap (Gemma-class targets) are handled inside the selector's top-k. The state
+diff --git c/exllamav3/exllamav3_ext/bindings.cpp w/exllamav3/exllamav3_ext/bindings.cpp
+index 89ed872..111460e 100644
+--- c/exllamav3/exllamav3_ext/bindings.cpp
++++ w/exllamav3/exllamav3_ext/bindings.cpp
+@@ -393,6 +393,8 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m)
+ 
+     m.def("dflash2_dynconv", &dflash2_dynconv, "dflash2_dynconv");
+     m.def("dflash2_selector_walk", &dflash2_selector_walk, "dflash2_selector_walk");
++    m.def("dflash2_selector_tree", &dflash2_selector_tree, "dflash2_selector_tree");
++    m.def("compact_kv_rows", &compact_kv_rows, "compact_kv_rows");
+     m.def("dflash2_topk", &dflash2_topk, "dflash2_topk");
+     m.def("cache_rotate", &cache_rotate, "cache_rotate");
+     m.def("dspark_write_rows", &dspark_write_rows, "dspark_write_rows");
+diff --git c/exllamav3/exllamav3_ext/dflash2.cu w/exllamav3/exllamav3_ext/dflash2.cu
+index 0d8020d..e30673c 100644
+--- c/exllamav3/exllamav3_ext/dflash2.cu
++++ w/exllamav3/exllamav3_ext/dflash2.cu
+@@ -307,7 +307,6 @@ void dflash2_selector_walk
+     cuda_check(cudaPeekAtLastError());
+ }
+ 
+-
+ // Top-k over the draft block's logits for the selector, one launch for all rows (torch.topk
+ // spends ~18 launches on its radix select). Each row is split over blocks of 256 threads x E
+ // elements; every thread holds its E elements in registers and tracks its running maximum,
+@@ -550,3 +549,297 @@ void dflash2_topk
+     #undef LAUNCH
+     cuda_check(cudaPeekAtLastError());
+ }
++
++// =================================================================================================
++// Lossless 16-node DFlash-2 probability tree builder (zero extra draft pass!)
++// out_tree_meta has 2 * TREE_N int32 entries:
++//   [0 .. TREE_N-1]          = uint32 ancestor bitmask
++//   [TREE_N .. 2*TREE_N-1]   = node depth (0..rows)
++// =================================================================================================
++
++template <typename TG, typename TC, int TREE_N>
++__global__ __launch_bounds__(WALK_THREADS)
++void dflash2_selector_tree_kernel
++(
++    const float* __restrict__ unary,
++    const int64_t* __restrict__ cands,
++    const TG* __restrict__ gate,
++    const TC* __restrict__ pred_cb,
++    const TC* __restrict__ succ_cb,
++    const int64_t* __restrict__ anchor,
++    const float inv_temp,
++    const bool force_spine,
++    int64_t* __restrict__ out_ids,
++    int32_t* __restrict__ out_parent,
++    int32_t* __restrict__ out_depth,
++    int32_t* __restrict__ out_tree_meta,
++    const int rows,
++    const int k,
++    const int rank
++)
++{
++    extern __shared__ float smem[];
++    float* a_g = smem;                      // [rank]
++    float* scores = smem + rank;            // [k]
++
++    __shared__ int64_t node_tok[TREE_N];
++    __shared__ int32_t node_par[TREE_N];
++    __shared__ int32_t node_dep[TREE_N];
++    __shared__ uint32_t node_mask[TREE_N];
++    __shared__ float node_prob[TREE_N];
++
++    constexpr int FMAX = 512;
++    __shared__ float f_prob[FMAX];
++    __shared__ int16_t f_par[FMAX];
++    __shared__ int16_t f_dep[FMAX];
++    __shared__ int64_t f_tok[FMAX];
++    __shared__ int f_count;
++    __shared__ int spine_best_fc;
++
++    const int t = threadIdx.x;
++    const int warp = t / 32, lane = t % 32;
++
++    if (t == 0)
++    {
++        node_tok[0] = anchor[0];
++        node_par[0] = -1;
++        node_dep[0] = 0;
++        node_mask[0] = 1u;
++        node_prob[0] = 1.0f;
++        f_count = 0;
++    }
++    __syncthreads();
++
++    for (int exp_idx = 0; exp_idx < TREE_N - 1; ++exp_idx)
++    {
++        const int d = node_dep[exp_idx];
++        if (t == 0) spine_best_fc = -1;
++        if (d < rows)
++        {
++            const int64_t pred = node_tok[exp_idx];
++            const TC* a_row = pred_cb + pred * rank;
++            const TG* g_row = gate + (int64_t) d * rank;
++            for (int r = t; r < rank; r += WALK_THREADS)
++                a_g[r] = to_f(a_row[r]) * to_f(g_row[r]);
++            __syncthreads();
++
++            const int64_t* c_row = cands + (int64_t) d * k;
++            const float* u_row = unary + (int64_t) d * k;
++            for (int c = warp; c < k; c += WALK_THREADS / 32)
++            {
++                const TC* b_row = succ_cb + c_row[c] * rank;
++                float dot = 0.0f;
++                for (int r = lane; r < rank; r += 32)
++                    dot += a_g[r] * to_f(b_row[r]);
++                for (int offset = 16; offset > 0; offset /= 2)
++                    dot += __shfl_xor_sync(0xffffffff, dot, offset);
++                if (lane == 0) scores[c] = u_row[c] + dot;
++            }
++            __syncthreads();
++
++            if (t == 0)
++            {
++                int top_c = 0;
++                float max_s = scores[0];
++                for (int c = 1; c < k; ++c)
++                {
++                    if (scores[c] > max_s) { max_s = scores[c]; top_c = c; }
++                }
++                float sum_e = 0.0f;
++                for (int c = 0; c < k; ++c)
++                {
++                    scores[c] = __expf((scores[c] - max_s) * inv_temp);
++                    sum_e += scores[c];
++                }
++                float inv_sum = (sum_e > 0.0f) ? (node_prob[exp_idx] / sum_e) : 0.0f;
++                int fc = f_count;
++                for (int c = 0; c < k; ++c)
++                {
++                    if (fc < FMAX)
++                    {
++                        if (c == top_c) spine_best_fc = fc;
++                        f_prob[fc] = scores[c] * inv_sum;
++                        f_par[fc] = (int16_t) exp_idx;
++                        f_dep[fc] = (int16_t) (d + 1);
++                        f_tok[fc] = c_row[c];
++                        fc++;
++                    }
++                }
++                f_count = fc;
++            }
++        }
++        __syncthreads();
++
++        if (t == 0)
++        {
++            const int n_new = exp_idx + 1;
++            int best = -1;
++            float best_p = -1.0f;
++            if (force_spine && exp_idx < rows && spine_best_fc >= 0)
++            {
++                best = spine_best_fc;
++                best_p = f_prob[best];
++            }
++            else
++            {
++                const int fc = f_count;
++                for (int i = 0; i < fc; ++i)
++                {
++                    float p = f_prob[i];
++                    if (p <= best_p) continue;
++                    int par = f_par[i];
++                    int64_t tok = f_tok[i];
++                    bool dup = false;
++                    for (int j = 1; j < n_new; ++j)
++                    {
++                        if (node_par[j] == par && node_tok[j] == tok) { dup = true; break; }
++                    }
++                    if (dup) { f_prob[i] = -1.0f; continue; }
++                    best_p = p;
++                    best = i;
++                }
++            }
++            if (best >= 0)
++            {
++                int par = f_par[best];
++                int dep = f_dep[best];
++                node_tok[n_new] = f_tok[best];
++                node_par[n_new] = par;
++                node_dep[n_new] = dep;
++                node_mask[n_new] = node_mask[par] | (1u << n_new);
++                node_prob[n_new] = best_p;
++                f_prob[best] = -1.0f;
++            }
++            else
++            {
++                node_tok[n_new] = node_tok[0];
++                node_par[n_new] = 0;
++                node_dep[n_new] = 1;
++                node_mask[n_new] = 1u | (1u << n_new);
++                node_prob[n_new] = 0.0f;
++            }
++        }
++        __syncthreads();
++    }
++
++    if (t < TREE_N)
++    {
++        out_ids[t] = node_tok[t];
++        out_parent[t] = node_par[t];
++        out_depth[t] = node_dep[t];
++        out_tree_meta[t] = (int32_t) node_mask[t];
++        out_tree_meta[TREE_N + t] = node_dep[t];
++    }
++}
++
++void dflash2_selector_tree
++(
++    const at::Tensor& unary,
++    const at::Tensor& cands,
++    const at::Tensor& gate,
++    const at::Tensor& pred_cb,
++    const at::Tensor& succ_cb,
++    const at::Tensor& anchor,
++    double temp_scale,
++    int64_t tree_size,
++    bool force_spine,
++    at::Tensor& out_ids,
++    at::Tensor& out_parent,
++    at::Tensor& out_depth,
++    at::Tensor& out_tree_meta
++)
++{
++    const at::cuda::OptionalCUDAGuard device_guard(unary.device());
++    cudaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
++
++    TORCH_CHECK(unary.dim() == 3 && unary.size(0) == 1, "dflash2_selector_tree: bsz must be 1");
++    TORCH_CHECK(tree_size == 16, "dflash2_selector_tree: tree_size must be 16");
++    int rows = (int) unary.size(1);
++    int k = (int) unary.size(2);
++    int rank = (int) gate.size(2);
++    TORCH_CHECK(k >= 1 && k <= 32, "dflash2_selector_tree: k must be 1..32");
++    TORCH_CHECK(out_ids.numel() == tree_size && out_parent.numel() == tree_size &&
++                out_depth.numel() == tree_size && out_tree_meta.numel() == 2 * tree_size,
++                "dflash2_selector_tree: output size mismatch");
++
++    float inv_temp = (temp_scale > 1e-6) ? (float) (1.0 / temp_scale) : 1.0f;
++    size_t smem = (rank + k) * sizeof(float);
++
++    #define LAUNCH(TG, TC) \
++        dflash2_selector_tree_kernel<TG, TC, 16><<<1, WALK_THREADS, smem, stream>>> \
++        ( \
++            (const float*) unary.data_ptr(), (const int64_t*) cands.data_ptr(), (const TG*) gate.data_ptr(), \
++            (const TC*) pred_cb.data_ptr(), (const TC*) succ_cb.data_ptr(), (const int64_t*) anchor.data_ptr(), \
++            inv_temp, force_spine, \
++            (int64_t*) out_ids.data_ptr(), (int32_t*) out_parent.data_ptr(), \
++            (int32_t*) out_depth.data_ptr(), (int32_t*) out_tree_meta.data_ptr(), \
++            rows, k, rank \
++        );
++    if (gate.dtype() == at::kHalf) { if (pred_cb.dtype() == at::kHalf) { LAUNCH(half, half) } else { LAUNCH(half, __nv_bfloat16) } }
++    else                           { if (pred_cb.dtype() == at::kHalf) { LAUNCH(float, half) } else { LAUNCH(float, __nv_bfloat16) } }
++    #undef LAUNCH
++    cuda_check(cudaPeekAtLastError());
++}
++
++// =================================================================================================
++// Single-launch in-place KV cache row compaction (ordered per tensor, zero race condition)
++// =================================================================================================
++
++__global__ void compact_kv_rows_kernel
++(
++    const int64_t* __restrict__ ptrs,
++    const int32_t* __restrict__ row_bytes,
++    const int64_t* __restrict__ src_rows,
++    const int64_t* __restrict__ dst_rows,
++    const int num_moves
++)
++{
++    const int b = blockIdx.x;
++    uint8_t* base = (uint8_t*) (uintptr_t) ptrs[b];
++    const int rb = row_bytes[b];
++    const int tid = threadIdx.x;
++    const int nwords = rb >> 2;
++    const int rem_off = nwords << 2;
++
++    for (int m = 0; m < num_moves; ++m)
++    {
++        const int64_t s = src_rows[m];
++        const int64_t d = dst_rows[m];
++        if (s != d)
++        {
++            const uint32_t* sp = (const uint32_t*) (base + s * (int64_t) rb);
++            uint32_t* dp = (uint32_t*) (base + d * (int64_t) rb);
++            for (int i = tid; i < nwords; i += blockDim.x)
++                dp[i] = sp[i];
++            if (tid < (rb - rem_off))
++                base[d * (int64_t) rb + rem_off + tid] = base[s * (int64_t) rb + rem_off + tid];
++        }
++        __syncthreads();
++    }
++}
++
++void compact_kv_rows
++(
++    const at::Tensor& ptrs,
++    const at::Tensor& row_bytes,
++    const at::Tensor& src_rows,
++    const at::Tensor& dst_rows
++)
++{
++    const at::cuda::OptionalCUDAGuard device_guard(ptrs.device());
++    cudaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
++
++    int num_tensors = (int) ptrs.numel();
++    int num_moves = (int) src_rows.numel();
++    if (!num_tensors || !num_moves) return;
++    TORCH_CHECK(row_bytes.numel() == num_tensors && dst_rows.numel() == num_moves, "compact_kv_rows: shape mismatch");
++
++    compact_kv_rows_kernel<<<num_tensors, 128, 0, stream>>>(
++        (const int64_t*) ptrs.data_ptr(),
++        (const int32_t*) row_bytes.data_ptr(),
++        (const int64_t*) src_rows.data_ptr(),
++        (const int64_t*) dst_rows.data_ptr(),
++        num_moves
++    );
++    cuda_check(cudaPeekAtLastError());
++}
+diff --git c/exllamav3/exllamav3_ext/dflash2.cuh w/exllamav3/exllamav3_ext/dflash2.cuh
+index 2263eec..2b8f575 100644
+--- c/exllamav3/exllamav3_ext/dflash2.cuh
++++ w/exllamav3/exllamav3_ext/dflash2.cuh
+@@ -33,3 +33,28 @@ void dflash2_topk
+     at::Tensor& values,
+     at::Tensor& indices
+ );
++
++void dflash2_selector_tree
++(
++    const at::Tensor& unary,
++    const at::Tensor& cands,
++    const at::Tensor& gate,
++    const at::Tensor& pred_cb,
++    const at::Tensor& succ_cb,
++    const at::Tensor& anchor,
++    double temp_scale,
++    int64_t tree_size,
++    bool force_spine,
++    at::Tensor& out_ids,
++    at::Tensor& out_parent,
++    at::Tensor& out_depth,
++    at::Tensor& out_tree_meta
++);
++
++void compact_kv_rows
++(
++    const at::Tensor& ptrs,
++    const at::Tensor& row_bytes,
++    const at::Tensor& src_rows,
++    const at::Tensor& dst_rows
++);
+diff --git c/exllamav3/exllamav3_ext/libtorch/attention.cpp w/exllamav3/exllamav3_ext/libtorch/attention.cpp
+index 71d5e48..1b312ed 100644
+--- c/exllamav3/exllamav3_ext/libtorch/attention.cpp
++++ w/exllamav3/exllamav3_ext/libtorch/attention.cpp
+@@ -556,6 +556,19 @@ void BC_Attention::configure_slot_qsa
+     }
+ }
+ 
++void BC_Attention::set_slot_tree_meta
++(
++    int bsz,
++    int q_len,
++    int regime,
++    at::Tensor tree_meta
++)
++{
++    Slot& s = slot(bsz, q_len, regime);
++    TORCH_CHECK(s.configured, "BC_Attention: configure_slot before set_slot_tree_meta");
++    s.tree_meta = std::move(tree_meta);
++}
++
+ void BC_Attention::configure_slot_hot
+ (
+     int bsz,
+@@ -1278,7 +1291,7 @@ void BC_Attention::run_gr
+             (void*) (intptr_t) split_len,
+             (void*) (intptr_t) (hot ? (int) hot_vbt.size(1) : (int) block_table.size(1)),
+             (void*) (intptr_t) num_splits,
+-            (void*) s.q.data_ptr(),  // sinks: dead arg, slots compile with HAS_SINKS = false
++            s.tree_meta ? (void*) s.tree_meta.value().data_ptr() : (void*) s.q.data_ptr(),  // sinks (dead) or tree_meta when TREE_MASK=True
+         };
+         // Per-query kernels take the clipped relative states and reversed fp16 bank
+         if (per_query)
+diff --git c/exllamav3/exllamav3_ext/libtorch/attention.h w/exllamav3/exllamav3_ext/libtorch/attention.h
+index ccc2076..4837268 100644
+--- c/exllamav3/exllamav3_ext/libtorch/attention.h
++++ w/exllamav3/exllamav3_ext/libtorch/attention.h
+@@ -265,6 +265,7 @@ struct BC_Attention
+         at::Tensor rel_st;       // (R, qh * d_rel) projected relative states
+         at::Tensor rel;          // (R, qh, extent) relative bias table
+         at::Tensor qsinks;       // (R, qh) fp32 sink logits
++        c10::optional<at::Tensor> tree_meta; // optional (16,) int32 tree (depth<<16)|mask for k_split
+ 
+         std::unique_ptr<Graph> graph;
+     };
+@@ -420,6 +421,14 @@ struct BC_Attention
+         c10::optional<at::Tensor> yp
+     );
+ 
++    void set_slot_tree_meta
++    (
++        int bsz,
++        int q_len,
++        int regime,
++        at::Tensor tree_meta
++    );
++
+     // Attaches the QSA statics/kernels to an already-configured slot. Selection pieces are
+     // nullopt/null for regime-0 slots
+     void configure_slot_qsa
+diff --git c/exllamav3/exllamav3_ext/libtorch/attention_bc.h w/exllamav3/exllamav3_ext/libtorch/attention_bc.h
+index ca79198..468b953 100644
+--- c/exllamav3/exllamav3_ext/libtorch/attention_bc.h
++++ w/exllamav3/exllamav3_ext/libtorch/attention_bc.h
+@@ -174,6 +174,12 @@ py::class_<BC_Attention, std::shared_ptr<BC_Attention>>(m, "BC_Attention").def
+     py::arg("xp"),
+     py::arg("yp")
+ )
++.def("set_slot_tree_meta", &BC_Attention::set_slot_tree_meta,
++    py::arg("bsz"),
++    py::arg("q_len"),
++    py::arg("regime"),
++    py::arg("tree_meta")
++)
+ .def("configure_slot_qsa", &BC_Attention::configure_slot_qsa,
+     py::arg("bsz"),
+     py::arg("q_len"),
+diff --git c/exllamav3/exllamav3_ext/libtorch/mlp.cpp w/exllamav3/exllamav3_ext/libtorch/mlp.cpp
+index 9ec9215..e24b7d9 100644
+--- c/exllamav3/exllamav3_ext/libtorch/mlp.cpp
++++ w/exllamav3/exllamav3_ext/libtorch/mlp.cpp
+@@ -6,6 +6,9 @@
+ #include "../util.h"
+ #include "../hgemm.cuh"
+ #include "../quant/exl3_gemm.cuh"
++#if !defined(USE_ROCM)
++    #include "../quant/exl3_gemm_reg_m16.cuh"
++#endif
+ #include "../activation.cuh"
+ #include "../add.cuh"
+ 
+@@ -29,6 +32,45 @@ void BC_GatedMLP::run_bszN_gr
+     at::Tensor a_n       = a.slice(1, 0, num_tokens);
+     at::Tensor down_xh_n = down_xh.slice(1, 0, num_tokens);
+ 
++#if !defined(USE_ROCM)
++    fused_reg_m16[num_tokens - 1] = false;
++    if (!gu_ptrs_trellis && gate && up && down &&
++        !gate->bias && !up->bias && !down->bias &&
++        act_silu && act_limit == 0.0f &&
++        gate->mul1 && up->mul1 && down->mul1 &&
++        gate->suh.defined() && gate->svh.defined() &&
++        up->suh.defined() && up->svh.defined() &&
++        down->suh.defined() && down->svh.defined() &&
++        x.dtype() == at::kHalf && (d.dtype() == at::kHalf || d.dtype() == at::kFloat) &&
++        num_tokens >= 3 && num_tokens <= 16)
++    {
++        const int tg_u16 = gate->trellis.size(2);
++        const int tu_u16 = up->trellis.size(2);
++        const int td_u16 = down->trellis.size(2);
++        if ((tg_u16 % 16) == 0 && (tu_u16 % 16) == 0 && (td_u16 % 16) == 0)
++        {
++            const int K_g = tg_u16 / 16;
++            const int K_u = tu_u16 / 16;
++            const int K_d = td_u16 / 16;
++            const int hidden_size = (int) x.size(-1);
++            const int interm_size = (int) gate->trellis.size(1) * 16;
++            cudaStream_t stream = graph ? graph->capture_stream : at::cuda::getCurrentCUDAStream().stream();
++            if (exl3_mlp_reg_m16_try_launch(
++                    (const half*) x.data_ptr(),
++                    (const uint16_t*) gate->trellis.data_ptr(), (const half*) gate->suh.data_ptr(), (const half*) gate->svh.data_ptr(),
++                    (const uint16_t*) up->trellis.data_ptr(),   (const half*) up->suh.data_ptr(),   (const half*) up->svh.data_ptr(),
++                    (const uint16_t*) down->trellis.data_ptr(), (const half*) down->suh.data_ptr(), (const half*) down->svh.data_ptr(),
++                    (half*) guh_n.data_ptr(), (half*) down_xh_n.data_ptr(), (void*) d.data_ptr(),
++                    num_tokens, hidden_size, interm_size, K_g, K_u, K_d,
++                    d.dtype() == at::kFloat, x.device().index(), stream, graph))
++            {
++                fused_reg_m16[num_tokens - 1] = true;
++                return;
++            }
++        }
++    }
++#endif
++
+     if (gu_ptrs_trellis)
+     {
+         exl3_mgemm_gr
+@@ -114,26 +156,34 @@ void BC_GatedMLP::run_bszN
+         }
+ 
+         std::vector<PPTR> args;
+-        if (gu_ptrs_trellis)
++        if (fused_reg_m16[graphidx])
+         {
+-            args.emplace_back(GP_mgemm_A, (void*) x.data_ptr());
++            args.emplace_back(GP_gemm_A, (void*) x.data_ptr());
++            args.emplace_back(GP_gemm_C, (void*) d.data_ptr());
+         }
+         else
+         {
+-            at::Tensor gu_n = slot_pair_view(gu, num_tokens);
+-            // The gate/up GEMMs record their own GP_gemm_C sites ahead of the down projection's;
+-            // patch them with their (static) values so the site walk stays aligned and the final
+-            // GP_gemm_C entry binds to the down projection
+-            args.emplace_back(GP_gemm_A, (void*) x.data_ptr());
+-            args.emplace_back(GP_gemm_C, (void*) gu_n.select(0, 0).data_ptr());
+-            args.emplace_back(GP_gemm_A, (void*) x.data_ptr());
+-            args.emplace_back(GP_gemm_C, (void*) gu_n.select(0, 1).data_ptr());
+-        }
+-        args.emplace_back(GP_gemm_C, (void*) d.data_ptr());
+-        if (down->bias)
+-        {
+-            args.emplace_back(GP_add_x, (void*) d.data_ptr());
+-            args.emplace_back(GP_add_z, (void*) d.data_ptr());
++            if (gu_ptrs_trellis)
++            {
++                args.emplace_back(GP_mgemm_A, (void*) x.data_ptr());
++            }
++            else
++            {
++                at::Tensor gu_n = slot_pair_view(gu, num_tokens);
++                // The gate/up GEMMs record their own GP_gemm_C sites ahead of the down projection's;
++                // patch them with their (static) values so the site walk stays aligned and the final
++                // GP_gemm_C entry binds to the down projection
++                args.emplace_back(GP_gemm_A, (void*) x.data_ptr());
++                args.emplace_back(GP_gemm_C, (void*) gu_n.select(0, 0).data_ptr());
++                args.emplace_back(GP_gemm_A, (void*) x.data_ptr());
++                args.emplace_back(GP_gemm_C, (void*) gu_n.select(0, 1).data_ptr());
++            }
++            args.emplace_back(GP_gemm_C, (void*) d.data_ptr());
++            if (down->bias)
++            {
++                args.emplace_back(GP_add_x, (void*) d.data_ptr());
++                args.emplace_back(GP_add_z, (void*) d.data_ptr());
++            }
+         }
+ 
+         g.launch(args, stream);
+diff --git c/exllamav3/exllamav3_ext/libtorch/mlp.h w/exllamav3/exllamav3_ext/libtorch/mlp.h
+index 8cb7549..597610a 100644
+--- c/exllamav3/exllamav3_ext/libtorch/mlp.h
++++ w/exllamav3/exllamav3_ext/libtorch/mlp.h
+@@ -42,6 +42,7 @@ struct BC_GatedMLP
+     // graph_bszN[num_tokens - 1] covers num_tokens 1..MAX_BSZN (num_tokens==1 behaves exactly as
+     // the original dedicated bsz-1 path)
+     Graph graph_bszN[MAX_BSZN];
++    bool fused_reg_m16[MAX_BSZN] = {};
+ 
+     // guh/gu hold TWO slots (gate, up) side by side; the fused mgemm kernel addresses slot j at
+     // raw offset j*size_m*size_k from the base pointer, which only lines up with a slice of the
+diff --git c/exllamav3/exllamav3_ext/quant/exl3_dq.cuh w/exllamav3/exllamav3_ext/quant/exl3_dq.cuh
+index fb2f965..e90fe6e 100644
+--- c/exllamav3/exllamav3_ext/quant/exl3_dq.cuh
++++ w/exllamav3/exllamav3_ext/quant/exl3_dq.cuh
+@@ -530,16 +530,18 @@ __device__ __forceinline__ void dq_dispatch_pre
+         const uint32_t a = ptr[m.p0 & 31u];
+         const uint32_t b = ptr[(m.p0 >> 5) & 31u];
+         const int s0 = (int) ((m.p0 >> 10) & 31u);
++        const uint32_t hi = a >> s0;
+         uint32_t t7 = __funnelshift_r(b, a, s0);
++        uint32_t t3;
++        FSHF_IMM(t3, t7, hi, 12);
+         w7 = t7 & 0xffffu;
+-        w6 = (t7 >> 3) & 0xffffu;
+-        w5 = (t7 >> 6) & 0xffffu;
+-        w4 = (t7 >> 9) & 0xffffu;
+-        uint32_t t3 = fshift(b, a, s0 + 12);
++        BFE16_IMM(w6, t7, 3);
++        BFE16_IMM(w5, t7, 6);
++        BFE16_IMM(w4, t7, 9);
+         w3 = t3 & 0xffffu;
+-        w2 = (t3 >> 3) & 0xffffu;
+-        w1 = (t3 >> 6) & 0xffffu;
+-        w0 = (t3 >> 9) & 0xffffu;
++        BFE16_IMM(w2, t3, 3);
++        BFE16_IMM(w1, t3, 6);
++        BFE16_IMM(w0, t3, 9);
+     }
+     else if constexpr (bits == 5)
+     {
+@@ -664,16 +666,18 @@ __device__ __forceinline__ void dq_extract_w8_pre
+         const uint32_t a = ptr[m.p0 & 31u];
+         const uint32_t b = ptr[(m.p0 >> 5) & 31u];
+         const int s0 = (int) ((m.p0 >> 10) & 31u);
++        const uint32_t hi = a >> s0;
+         uint32_t t7 = __funnelshift_r(b, a, s0);
++        uint32_t t3;
++        FSHF_IMM(t3, t7, hi, 12);
+         w7 = t7 & 0xffffu;
+-        w6 = (t7 >> 3) & 0xffffu;
+-        w5 = (t7 >> 6) & 0xffffu;
+-        w4 = (t7 >> 9) & 0xffffu;
+-        uint32_t t3 = fshift(b, a, s0 + 12);
++        BFE16_IMM(w6, t7, 3);
++        BFE16_IMM(w5, t7, 6);
++        BFE16_IMM(w4, t7, 9);
+         w3 = t3 & 0xffffu;
+-        w2 = (t3 >> 3) & 0xffffu;
+-        w1 = (t3 >> 6) & 0xffffu;
+-        w0 = (t3 >> 9) & 0xffffu;
++        BFE16_IMM(w2, t3, 3);
++        BFE16_IMM(w1, t3, 6);
++        BFE16_IMM(w0, t3, 9);
+     }
+     else if constexpr (bits == 4)
+     {
+diff --git c/exllamav3/exllamav3_ext/quant/exl3_gemm.cu w/exllamav3/exllamav3_ext/quant/exl3_gemm.cu
+index 3d05d9e..4042965 100644
+--- c/exllamav3/exllamav3_ext/quant/exl3_gemm.cu
++++ w/exllamav3/exllamav3_ext/quant/exl3_gemm.cu
+@@ -14,6 +14,7 @@ namespace cg = cooperative_groups;
+ #include "exl3_gemv_int8.cuh"
+ #if !defined(USE_ROCM)
+     #include "exl3_gemv_fp32.cuh"
++    #include "exl3_gemm_reg_m16.cuh"
+ #endif
+ #include "coop_autotune.cuh"
+ #if defined(USE_ROCM)
+@@ -271,6 +272,17 @@ int exl3_gemm_gr
+             return 0;
+     }
+ 
++#if !defined(USE_ROCM)
++    if (force_shape_idx <= 0 && force_num_sms <= 0 &&
++        exl3_gemm_reg_m16_try_launch(A_ptr, B_ptr, C_ptr, suh_ptr, A_had_ptr, svh_ptr,
++                                     size_m, size_k, size_n, K, half_k, cb, c_fp32,
++                                     device, cc, num_sms, stream, graph))
++    {
++        cuda_check(cudaPeekAtLastError());
++        return 93;
++    }
++#endif
++
+ #if !defined(USE_ROCM)
+     if (force_shape_idx <= 0 && force_num_sms <= 0 &&
+         exl3_gemv_fp32_try_launch(A_ptr, B_ptr, C_ptr, suh_ptr, A_had_ptr, svh_ptr,
+@@ -772,6 +784,17 @@ int exl3_mgemm_gr
+ #endif
+ 
+ #if !defined(USE_ROCM)
++    if (force_shape_idx <= 0 && force_num_sms <= 0 && min_index < 0 && num_tokens == 1 &&
++        !indices_ptr && !weights_ptr &&
++        exl3_mgemm_reg_m16_try_launch(A_ptr, (const uint16_t**) B_ptr_ptr, C_ptr, (const half**) suh_ptr_ptr, (half*) A_had_ptr, (const half**) svh_ptr_ptr,
++                                      size_m, size_k, size_n, bszm_in, bszm_out,
++                                      K, half_k, cb, c_fp32,
++                                      size_n_list_ptr, (const uintptr_t*) c_list_ptr, n_stride_list_ptr, had_src_list_ptr, num_had_src, n_div,
++                                      device, cc, num_sms, stream, graph))
++    {
++        cuda_check(cudaPeekAtLastError());
++        return 93;
++    }
+     if (force_shape_idx <= 0 && force_num_sms <= 0 && min_index < 0 && num_tokens == 1 &&
+         exl3_mgemm_fp32_try_launch(A_ptr, B_ptr_ptr, C_ptr, suh_ptr_ptr, svh_ptr_ptr,
+                                    indices_ptr, weights_ptr, size_n_list_ptr, c_list_ptr,
+diff --git c/exllamav3/exllamav3_ext/quant/exl3_gemm_reg_m16.cu w/exllamav3/exllamav3_ext/quant/exl3_gemm_reg_m16.cu
+new file mode 100644
+index 0000000..7998938
+--- /dev/null
++++ w/exllamav3/exllamav3_ext/quant/exl3_gemm_reg_m16.cu
+@@ -0,0 +1,1858 @@
++#if !defined(USE_ROCM)
++
++#include <cuda_fp16.h>
++#include <cstdlib>
++#include "exl3_gemm_reg_m16.cuh"
++#include "../util.h"
++#include "../util.cuh"
++#include "../ptx.cuh"
++#include "exl3_devctx.cuh"
++#include "codebook.cuh"
++#include "hadamard_inner.cuh"
++
++namespace {
++
++static int _reg_m16_mode = -1;
++
++static int reg_m16_mode()
++{
++    if (_reg_m16_mode < 0)
++    {
++        const char* e = std::getenv("EXL3_REG_M16");
++        _reg_m16_mode = e ? atoi(e) : 1;
++    }
++    return _reg_m16_mode;
++}
++
++// Fixed 16 MB per-device partial-sum workspace (never reallocated so CUDA graph pointers stay valid)
++static float* reg_m16_ws[MAX_DEVICES] = {};
++static constexpr size_t REG_M16_WS_FLOATS = WORKSPACE_SIZE / sizeof(float); // 4M floats = 16 MB
++
++static float* get_reg_m16_ws(int device, size_t need_floats)
++{
++    if (need_floats > REG_M16_WS_FLOATS) return nullptr;
++    if (!reg_m16_ws[device])
++    {
++        cuda_check(cudaMalloc(&reg_m16_ws[device], REG_M16_WS_FLOATS * sizeof(float)));
++    }
++    return reg_m16_ws[device];
++}
++
++// Pure-register 128-element Hadamard transform (ZERO shared memory, ZERO blockIdx.y dependency!)
++__device__ __forceinline__ void reg_had128_f4(float4& v, int lane)
++{
++    float s0 = v.x + v.y, d0 = v.x - v.y;
++    float s1 = v.z + v.w, d1 = v.z - v.w;
++    v.x = s0 + s1;
++    v.y = d0 + d1;
++    v.z = s0 - s1;
++    v.w = d0 - d1;
++    shuffle_had_f4x32(v.x, v.y, v.z, v.w, lane);
++    v.x *= 0.088388347648f;
++    v.y *= 0.088388347648f;
++    v.z *= 0.088388347648f;
++    v.w *= 0.088388347648f;
++}
++
++__device__ __forceinline__ float4 load_h4_f4(const half* p)
++{
++    const half2* p2 = (const half2*) p;
++    float2 a = __half22float2(p2[0]);
++    float2 b = __half22float2(p2[1]);
++    return make_float4(a.x, a.y, b.x, b.y);
++}
++
++__device__ __forceinline__ void store_f4_h4(half* p, const float4& v)
++{
++    half2* p2 = (half2*) p;
++    p2[0] = __floats2half2_rn(v.x, v.y);
++    p2[1] = __floats2half2_rn(v.z, v.w);
++}
++
++// Register-staged warp-shuffle dequant for bits=4, mul1 (cb=2): ZERO shared memory for B
++__device__ __forceinline__ void dq8_4bits_reg(uint32_t b_word, int lane_id, FragB& frag0, FragB& frag1)
++{
++    uint32_t a = __shfl_sync(0xffffffffu, b_word, (lane_id + 31) & 31);
++    uint32_t b = b_word;
++    uint32_t s, w0, w1, w2, w3, w4, w5, w6, w7;
++    FSHF_IMM(s, b, a, 20);
++    w7 = b & 0xffffu;
++    BFE16_IMM(w6, b, 4);
++    BFE16_IMM(w5, b, 8);
++    BFE16_IMM(w4, b, 12);
++    BFE16_IMM(w3, b, 16);
++    w2 = s & 0xffffu;
++    BFE16_IMM(w1, s, 4);
++    BFE16_IMM(w0, s, 8);
++    frag0[0] = decode_3inst_2<2>(w0, w1);
++    frag0[1] = decode_3inst_2<2>(w2, w3);
++    frag1[0] = decode_3inst_2<2>(w4, w5);
++    frag1[1] = decode_3inst_2<2>(w6, w7);
++}
++
++// Register-staged warp-shuffle dequant for bits=3, mul1 (cb=2): ZERO shared memory for B, no 64-bit fshift
++__device__ __forceinline__ void dq8_3bits_reg(uint32_t b_word, int src_a, int src_b, int s0, FragB& frag0, FragB& frag1)
++{
++    uint32_t a = __shfl_sync(0xffffffffu, b_word, src_a);
++    uint32_t b = __shfl_sync(0xffffffffu, b_word, src_b);
++    uint32_t hi = a >> s0;
++    uint32_t t7 = __funnelshift_r(b, a, s0);
++    uint32_t t3;
++    FSHF_IMM(t3, t7, hi, 12);
++    uint32_t w7 = t7 & 0xffffu;
++    uint32_t w6, w5, w4, w3, w2, w1, w0;
++    BFE16_IMM(w6, t7, 3);
++    BFE16_IMM(w5, t7, 6);
++    BFE16_IMM(w4, t7, 9);
++    w3 = t3 & 0xffffu;
++    BFE16_IMM(w2, t3, 3);
++    BFE16_IMM(w1, t3, 6);
++    BFE16_IMM(w0, t3, 9);
++    frag0[0] = decode_3inst_2<2>(w0, w1);
++    frag0[1] = decode_3inst_2<2>(w2, w3);
++    frag1[0] = decode_3inst_2<2>(w4, w5);
++    frag1[1] = decode_3inst_2<2>(w6, w7);
++}
++
++// Register-staged warp-shuffle dequant for bits=3.5 (KA=3, half_k=true, TWORDS=28 <= 32, mul1)
++__device__ __forceinline__ void dq8_35bits_reg(
++    uint32_t b_word, int lo7, int hi7, int s7, int lo3, int hi3, int s3,
++    FragB& frag0, FragB& frag1)
++{
++    uint32_t a7 = __shfl_sync(0xffffffffu, b_word, lo7);
++    uint32_t b7 = __shfl_sync(0xffffffffu, b_word, hi7);
++    uint32_t t7 = __funnelshift_r(b7, a7, s7);
++    uint32_t w7 = t7 & 0xffffu, w6, w5, w4;
++    BFE16_IMM(w6, t7, 4);
++    BFE16_IMM(w5, t7, 7);
++    BFE16_IMM(w4, t7, 11);
++
++    uint32_t a3 = __shfl_sync(0xffffffffu, b_word, lo3);
++    uint32_t b3 = __shfl_sync(0xffffffffu, b_word, hi3);
++    uint32_t t3 = __funnelshift_r(b3, a3, s3);
++    uint32_t w3 = t3 & 0xffffu, w2, w1, w0;
++    BFE16_IMM(w2, t3, 4);
++    BFE16_IMM(w1, t3, 7);
++    BFE16_IMM(w0, t3, 11);
++
++    frag0[0] = decode_3inst_2<2>(w0, w1);
++    frag0[1] = decode_3inst_2<2>(w2, w3);
++    frag1[0] = decode_3inst_2<2>(w4, w5);
++    frag1[1] = decode_3inst_2<2>(w6, w7);
++}
++
++// Register-staged warp-shuffle dequant for bits=6 (TWORDS=48, mul1: 2 regs/lane, zero SMEM for B)
++__device__ __forceinline__ uint32_t shfl48(uint32_t b0, uint32_t b1, int idx)
++{
++    uint32_t lo = __shfl_sync(0xffffffffu, b0, idx & 31);
++    uint32_t hi = __shfl_sync(0xffffffffu, b1, idx & 15);
++    return (idx < 32) ? lo : hi;
++}
++
++__device__ __forceinline__ void dq8_6bits_reg(
++    uint32_t b0, uint32_t b1, int i0, int i1, int i2, int is_even,
++    FragB& frag0, FragB& frag1)
++{
++    uint32_t u0 = shfl48(b0, b1, i0);
++    uint32_t u1 = shfl48(b0, b1, i1);
++    uint32_t u2 = shfl48(b0, b1, i2);
++    uint32_t t_lo = is_even ? __funnelshift_r(u2, u1, 16) : u1;
++    uint32_t t_hi = is_even ? __funnelshift_r(u1, u0, 16) : u0;
++    uint32_t s1;
++    FSHF_IMM(s1, t_lo, t_hi, 18);
++    uint32_t w7 = t_lo & 0xffffu, w6, w5, w4, w3, w2, w1, w0;
++    BFE16_IMM(w6, t_lo, 6);
++    BFE16_IMM(w5, t_lo, 12);
++    w4 = s1 & 0xffffu;
++    BFE16_IMM(w3, s1, 6);
++    BFE16_IMM(w2, s1, 12);
++    BFE16_IMM(w1, t_hi, 4);
++    BFE16_IMM(w0, t_hi, 10);
++    frag0[0] = decode_3inst_2<2>(w0, w1);
++    frag0[1] = decode_3inst_2<2>(w2, w3);
++    frag1[0] = decode_3inst_2<2>(w4, w5);
++    frag1[1] = decode_3inst_2<2>(w6, w7);
++}
++
++__global__ void reg_m16_had_in_kernel
++(
++    const half* __restrict__ A,
++    half* __restrict__ A_had,
++    const half* __restrict__ suh,
++    int size_m,
++    int size_k
++)
++{
++    int blocks_k = size_k >> 7;
++    int total_warps = size_m * blocks_k;
++    int w = blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5);
++    if (w >= total_warps) return;
++    int m = w / blocks_k;
++    int k0 = (w % blocks_k) << 7;
++    int lane = threadIdx.x & 31;
++    int off = m * size_k + k0 + (lane << 2);
++    float4 v = load_h4_f4(A + off);
++    float4 sc = load_h4_f4(suh + k0 + (lane << 2));
++    v.x *= sc.x; v.y *= sc.y; v.z *= sc.z; v.w *= sc.w;
++    reg_had128_f4(v, lane);
++    store_f4_h4(A_had + off, v);
++}
++
++template <int bits, int WARPS, int WNT, int MIN_CTA, bool half_k = false>
++__global__ __launch_bounds__(WARPS * 32, MIN_CTA)
++void reg_m16_gemm_kernel
++(
++    const half* __restrict__ A,
++    const uint32_t* __restrict__ B32,
++    float* __restrict__ partials,
++    int size_m,
++    int size_k,
++    int size_n,
++    int ksplit
++)
++{
++    constexpr int TWORDS = half_k ? (4 * (2 * bits + 1)) : (8 * bits);
++    constexpr int TILESIZE_N = WARPS * WNT * 16;
++    constexpr int FRAGS_N = WNT * 2;
++    constexpr int KSTEP = 4;
++    constexpr int A_COLS = KSTEP * 2; // 8 int4s per row
++    constexpr int A_SWIZ_MASK = A_COLS - 1;
++
++    __shared__ half sh_a[2][16 * (KSTEP * 16)]; // 4 KB SMEM -> high occupancy
++
++    const int tid = threadIdx.x;
++    const int warp_id = tid >> 5;
++    const int lane_id = tid & 31;
++
++    const int tile_n = blockIdx.x;
++    const int ks_id = blockIdx.y;
++    const int n0 = tile_n * TILESIZE_N;
++    if (n0 >= size_n) return;
++
++    const int total_k_tiles = size_k >> 4;
++    const int k_beg = (total_k_tiles * ks_id) / ksplit;
++    const int k_end = (total_k_tiles * (ks_id + 1)) / ksplit;
++    if (k_beg >= k_end) return;
++
++    int src_a = 0, src_b = 0, s0 = 0;
++    int lo7 = 0, hi7 = 0, s7 = 0, lo3 = 0, hi3 = 0, s3 = 0;
++    if constexpr (!half_k && bits == 3)
++    {
++        const int t_offset = lane_id << 3;
++        const int b1 = (t_offset + 257) * 3;
++        const int b0 = b1 - 16;
++        const int b2 = b1 + 21;
++        src_a = (b0 >> 5) >= 24 ? (b0 >> 5) - 24 : (b0 >> 5);
++        src_b = ((b2 - 1) >> 5) >= 24 ? ((b2 - 1) >> 5) - 24 : ((b2 - 1) >> 5);
++        s0 = (-b2) & 31;
++    }
++    else if constexpr (half_k && bits == 3)
++    {
++        const int e7 = ((lane_id << 2) + 4) * 7 + 896;
++        const int e3 = e7 - 14;
++        int l7 = (e7 - 27) >> 5, h7 = (e7 - 1) >> 5;
++        lo7 = l7 >= 28 ? l7 - 28 : l7;
++        hi7 = h7 >= 28 ? h7 - 28 : h7;
++        s7 = (-e7) & 31;
++        int l3 = (e3 - 27) >> 5, h3 = (e3 - 1) >> 5;
++        lo3 = l3 >= 28 ? l3 - 28 : l3;
++        hi3 = h3 >= 28 ? h3 - 28 : h3;
++        s3 = (-e3) & 31;
++    }
++
++    const int ntiles_full = size_n >> 4;
++    const size_t b_k_stride = (size_t) ntiles_full * TWORDS;
++    const int warp_nt0 = tile_n * (WARPS * WNT) + warp_id * WNT;
++    const uint32_t* bp_base = B32 + (size_t) warp_nt0 * TWORDS + lane_id;
++
++    auto load_a_chunk = [&] (int k_tile0, int buf)
++    {
++        int4* dst = (int4*) sh_a[buf];
++        constexpr int n_int4 = 16 * A_COLS;
++        int rem_k = (k_end - k_tile0) << 4;
++        for (int idx = tid; idx < n_int4; idx += WARPS * 32)
++        {
++            int m = idx >> 3;
++            int c = idx & A_SWIZ_MASK;
++            int c_swiz = c ^ (m & A_SWIZ_MASK);
++            if (m < size_m && (c << 3) < rem_k)
++            {
++                cp_async(dst + m * A_COLS + c_swiz, (const int4*) (A + m * size_k + (k_tile0 << 4)) + c);
++            }
++            else
++            {
++                dst[m * A_COLS + c_swiz] = make_int4(0, 0, 0, 0);
++            }
++        }
++        cp_async_fence();
++    };
++
++    auto ld_b_tile = [&] (int k_tile, uint32_t (&reg)[WNT])
++    {
++        const uint32_t* p = bp_base + (size_t) k_tile * b_k_stride;
++        #pragma unroll
++        for (int w = 0; w < WNT; ++w)
++        {
++            if constexpr (TWORDS < 32) reg[w] = (lane_id < TWORDS) ? __ldcs(p + w * TWORDS) : 0u;
++            else                       reg[w] = __ldcs(p + w * TWORDS);
++        }
++    };
++
++    const int ld_r = (lane_id & 7) + (((lane_id >> 3) & 1) << 3);
++    const int ld_c0 = (lane_id >> 4);
++
++    FragC frag_c[FRAGS_N];
++    #pragma unroll
++    for (int n = 0; n < FRAGS_N; ++n) frag_c[n] = {};
++    FragC_h frag_c_h[FRAGS_N];
++    #pragma unroll
++    for (int n = 0; n < FRAGS_N; ++n) frag_c_h[n] = {};
++
++    auto fold_h = [&] ()
++    {
++        #pragma unroll
++        for (int n = 0; n < FRAGS_N; ++n)
++        {
++            float2 f0 = __half22float2(frag_c_h[n][0]);
++            float2 f1 = __half22float2(frag_c_h[n][1]);
++            frag_c[n][0] += f0.x; frag_c[n][1] += f0.y;
++            frag_c[n][2] += f1.x; frag_c[n][3] += f1.y;
++            frag_c_h[n] = {};
++        }
++    };
++
++    load_a_chunk(k_beg, 0);
++    uint32_t b_cur[WNT], b_nxt[WNT];
++    ld_b_tile(k_beg, b_cur);
++
++    int abuf = 0;
++    int chunks_done = 0;
++    for (int kc = k_beg; kc < k_end; kc += KSTEP)
++    {
++        int next_kc = kc + KSTEP;
++        if (next_kc < k_end) load_a_chunk(next_kc, abuf ^ 1);
++        else cp_async_fence();
++        cp_async_wait<1>();
++        __syncthreads();
++
++        const int4* cur_a4 = (const int4*) sh_a[abuf];
++        int sub_end = (kc + KSTEP < k_end) ? KSTEP : (k_end - kc);
++
++        #pragma unroll
++        for (int s = 0; s < KSTEP; ++s)
++        {
++            if (s >= sub_end) break;
++            int k_cur = kc + s;
++            if (k_cur + 1 < k_end) ld_b_tile(k_cur + 1, b_nxt);
++
++            int c = (s << 1) + ld_c0;
++            int c_swiz = c ^ (ld_r & A_SWIZ_MASK);
++            FragA fa;
++            ldsm4(fa, cur_a4 + ld_r * A_COLS + c_swiz);
++
++            #pragma unroll
++            for (int w = 0; w < WNT; ++w)
++            {
++                FragB fb0, fb1;
++                if constexpr (half_k && bits == 3)      dq8_35bits_reg(b_cur[w], lo7, hi7, s7, lo3, hi3, s3, fb0, fb1);
++                else if constexpr (!half_k && bits == 3) dq8_3bits_reg(b_cur[w], src_a, src_b, s0, fb0, fb1);
++                else                                     dq8_4bits_reg(b_cur[w], lane_id, fb0, fb1);
++                ptx_mma_m16n8k16(fa, fb0, frag_c_h[2 * w]);
++                ptx_mma_m16n8k16(fa, fb1, frag_c_h[2 * w + 1]);
++            }
++            #pragma unroll
++            for (int w = 0; w < WNT; ++w) b_cur[w] = b_nxt[w];
++        }
++        __syncthreads();
++        abuf ^= 1;
++        chunks_done++;
++        if ((chunks_done & 3) == 0) fold_h();
++    }
++    fold_h();
++
++    const int r0 = lane_id >> 2;
++    const int r1 = r0 + 8;
++    const int c0 = (lane_id & 3) << 1;
++    const int n_warp_off = n0 + warp_id * WNT * 16;
++    float* pbase = partials + (size_t) ks_id * size_m * size_n;
++    if (r0 < size_m)
++    {
++        #pragma unroll
++        for (int n = 0; n < FRAGS_N; ++n)
++        {
++            float* dst = pbase + r0 * size_n + n_warp_off + n * 8 + c0;
++            dst[0] = frag_c[n][0];
++            dst[1] = frag_c[n][1];
++        }
++    }
++    if (r1 < size_m)
++    {
++        #pragma unroll
++        for (int n = 0; n < FRAGS_N; ++n)
++        {
++            float* dst = pbase + r1 * size_n + n_warp_off + n * 8 + c0;
++            dst[0] = frag_c[n][2];
++            dst[1] = frag_c[n][3];
++        }
++    }
++}
++
++// 6-bit ks=1 direct-epilogue kernel (W4T2, TILESIZE_N=128) for wide N (e.g. lm_head):
++// Fuses Hadamard-128 + svh right into the GEMM epilogue using sh_a -> ZERO partials, ZERO reduce launch!
++template <bool c_fp32>
++__global__ __launch_bounds__(128, 2)
++void reg_m16_gemm_6bit_direct_kernel
++(
++    const half* __restrict__ A,
++    const uint32_t* __restrict__ B32,
++    void* __restrict__ C,
++    const half* __restrict__ svh,
++    int size_m,
++    int size_k,
++    int size_n
++)
++{
++    constexpr int TWORDS = 48;
++    constexpr int WARPS = 4;
++    constexpr int WNT = 2;
++    constexpr int TILESIZE_N = 128;
++    constexpr int FRAGS_N = 4;
++    __shared__ half sh_a[2][16 * 64]; // 4 KB
++
++    const int tid = threadIdx.x, warp_id = tid >> 5, lane_id = tid & 31;
++    const int tile_n = blockIdx.x, n0 = tile_n * TILESIZE_N;
++    if (n0 >= size_n) return;
++    const int total_k_tiles = size_k >> 4;
++
++    const int is_even = ((lane_id & 1) == 0);
++    const int kk = lane_id >> 1;
++    const int i0 = is_even ? ((3 * kk + 47) % 48) : ((3 * kk + 49) % 48);
++    const int i1 = (i0 + 1 == 48) ? 0 : (i0 + 1);
++    const int i2 = (i1 + 1 == 48) ? 0 : (i1 + 1);
++
++    const size_t b_k_stride = (size_t) (size_n >> 4) * TWORDS;
++    const uint32_t* bp_base = B32 + (size_t) (tile_n * 8 + warp_id * 2) * TWORDS + lane_id;
++
++    auto load_a = [&](int k0, int buf) {
++        int4* dst = (int4*) sh_a[buf];
++        int rem_k = (total_k_tiles - k0) << 4;
++        for (int idx = tid; idx < 128; idx += 128) {
++            int m = idx >> 3, c = idx & 7, cs = c ^ (m & 7);
++            if (m < size_m && (c << 3) < rem_k) cp_async(dst + m * 8 + cs, (const int4*)(A + m * size_k + (k0 << 4)) + c);
++            else dst[m * 8 + cs] = make_int4(0, 0, 0, 0);
++        }
++        cp_async_fence();
++    };
++    auto ld_b = [&](int kt, uint32_t (&r0)[WNT], uint32_t (&r1)[WNT]) {
++        const uint32_t* p = bp_base + (size_t) kt * b_k_stride;
++        #pragma unroll
++        for (int w = 0; w < WNT; ++w) {
++            r0[w] = __ldcs(p + w * TWORDS);
++            r1[w] = (lane_id < 16) ? __ldcs(p + w * TWORDS + 32) : 0u;
++        }
++    };
++
++    const int ld_r = (lane_id & 7) + (((lane_id >> 3) & 1) << 3), ld_c0 = lane_id >> 4;
++    FragC frag_c[FRAGS_N] = {}; FragC_h frag_c_h[FRAGS_N] = {};
++    auto fold_h = [&]() {
++        #pragma unroll
++        for (int n = 0; n < FRAGS_N; ++n) {
++            float2 f0 = __half22float2(frag_c_h[n][0]), f1 = __half22float2(frag_c_h[n][1]);
++            frag_c[n][0] += f0.x; frag_c[n][1] += f0.y; frag_c[n][2] += f1.x; frag_c[n][3] += f1.y;
++            frag_c_h[n] = {};
++        }
++    };
++
++    load_a(0, 0);
++    uint32_t b0_c[WNT], b1_c[WNT], b0_n[WNT], b1_n[WNT];
++    ld_b(0, b0_c, b1_c);
++    int abuf = 0, chunks = 0;
++    for (int kc = 0; kc < total_k_tiles; kc += 4) {
++        if (kc + 4 < total_k_tiles) load_a(kc + 4, abuf ^ 1); else cp_async_fence();
++        cp_async_wait<1>(); __syncthreads();
++        const int4* ca = (const int4*) sh_a[abuf];
++        int sub = (kc + 4 < total_k_tiles) ? 4 : (total_k_tiles - kc);
++        #pragma unroll
++        for (int s = 0; s < 4; ++s) {
++            if (s >= sub) break;
++            if (kc + s + 1 < total_k_tiles) ld_b(kc + s + 1, b0_n, b1_n);
++            FragA fa; ldsm4(fa, ca + ld_r * 8 + (((s << 1) + ld_c0) ^ (ld_r & 7)));
++            #pragma unroll
++            for (int w = 0; w < WNT; ++w) {
++                FragB fb0, fb1;
++                dq8_6bits_reg(b0_c[w], b1_c[w], i0, i1, i2, is_even, fb0, fb1);
++                ptx_mma_m16n8k16(fa, fb0, frag_c_h[2 * w]);
++                ptx_mma_m16n8k16(fa, fb1, frag_c_h[2 * w + 1]);
++            }
++            #pragma unroll
++            for (int w = 0; w < WNT; ++w) { b0_c[w] = b0_n[w]; b1_c[w] = b1_n[w]; }
++        }
++        __syncthreads(); abuf ^= 1;
++        if ((++chunks & 3) == 0) fold_h();
++    }
++    fold_h();
++
++    float* sh_f = (float*) sh_a;
++    const int r0 = lane_id >> 2, c0 = (lane_id & 3) << 1;
++    const int lc = n0 + (lane_id << 2);
++    float4 sc = load_h4_f4(svh + lc);
++    for (int pass = 0; pass < 2; ++pass) {
++        __syncthreads();
++        #pragma unroll
++        for (int n = 0; n < FRAGS_N; ++n) {
++            float* dst = sh_f + r0 * 128 + warp_id * 32 + n * 8 + c0;
++            dst[0] = (pass == 0) ? frag_c[n][0] : frag_c[n][2];
++            dst[1] = (pass == 0) ? frag_c[n][1] : frag_c[n][3];
++        }
++        __syncthreads();
++        #pragma unroll
++        for (int r = warp_id; r < 8; r += WARPS) {
++            int m = pass * 8 + r;
++            if (m < size_m) {
++                float4 v = *(const float4*)(sh_f + r * 128 + (lane_id << 2));
++                reg_had128_f4(v, lane_id);
++                v.x *= sc.x; v.y *= sc.y; v.z *= sc.z; v.w *= sc.w;
++                if constexpr (c_fp32)
++                    *(float4*) (((float*) C) + (size_t) m * size_n + lc) = v;
++                else
++                    store_f4_h4(((half*) C) + (size_t) m * size_n + lc, v);
++            }
++        }
++    }
++}
++
++template <bool c_fp32>
++__global__ void reg_m16_reduce_had_out_kernel
++(
++    const float* __restrict__ partials,
++    void* __restrict__ C,
++    const half* __restrict__ svh,
++    int size_m,
++    int size_n,
++    int ksplit
++)
++{
++    int w = blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5);
++    int nb128 = size_n >> 7;
++    if (w >= size_m * nb128) return;
++    int m = w / nb128;
++    int col = (w % nb128) << 7;
++    int lane = threadIdx.x & 31;
++
++    float acc0 = 0.0f, acc1 = 0.0f, acc2 = 0.0f, acc3 = 0.0f;
++    for (int ks = 0; ks < ksplit; ++ks)
++    {
++        const float4 v = *(const float4*) (partials + ((size_t) ks * size_m + m) * size_n + col + (lane << 2));
++        acc0 += v.x; acc1 += v.y; acc2 += v.z; acc3 += v.w;
++    }
++
++    float4 v = make_float4(acc0, acc1, acc2, acc3);
++    reg_had128_f4(v, lane);
++    float4 sc = load_h4_f4(svh + col + (lane << 2));
++    v.x *= sc.x; v.y *= sc.y; v.z *= sc.z; v.w *= sc.w;
++    if constexpr (c_fp32)
++        *(float4*) (((float*) C) + m * size_n + col + (lane << 2)) = v;
++    else
++        store_f4_h4(((half*) C) + m * size_n + col + (lane << 2), v);
++}
++
++// Pick ksplit near target_blocks / total_nb, preferring an exact divisor of (total_k_tiles / 4)
++// so every K-split runs an exact multiple of KSTEP=4 with balanced wave work.
++static int pick_ksplit(int total_nb, int total_k_tiles, int target_blocks, int max_ks_ws, int max_ks_cap)
++{
++    int max_ks_k = MAX(1, total_k_tiles / 16);
++    int max_ks = MIN(max_ks_cap, MIN(max_ks_ws, max_ks_k));
++    if (max_ks < 1 || max_ks_ws < 1) return 0;
++    int raw = MAX(1, MIN(max_ks, (target_blocks + total_nb / 2) / total_nb));
++    int k_chunks = total_k_tiles >> 2;
++    if (k_chunks > 0)
++    {
++        if ((k_chunks % raw) == 0) return raw;
++        for (int delta = 1; delta <= 2; ++delta)
++        {
++            if (raw - delta >= 1 && (k_chunks % (raw - delta)) == 0) return raw - delta;
++            if (raw + delta <= max_ks && (k_chunks % (raw + delta)) == 0) return raw + delta;
++        }
++    }
++    return raw;
++}
++
++} // namespace
++
++bool exl3_gemm_reg_m16_enabled()
++{
++    return reg_m16_mode() != 0;
++}
++
++bool exl3_gemm_reg_m16_try_launch
++(
++    const half* A_ptr,
++    const uint16_t* B_ptr,
++    void* C_ptr,
++    const half* suh_ptr,
++    half* A_had_ptr,
++    const half* svh_ptr,
++    int size_m,
++    int size_k,
++    int size_n,
++    int K,
++    bool half_k,
++    int cb,
++    bool c_fp32,
++    int device,
++    int cc,
++    int num_sms,
++    cudaStream_t stream,
++    Graph* graph
++)
++{
++    if (!exl3_gemm_reg_m16_enabled()) return false;
++    if (cc != CC_AMPERE) return false;
++    if (cb != 2) return false;
++    if (size_m < 3 || size_m > 16) return false;
++    if (!suh_ptr || !A_had_ptr || !svh_ptr) return false;
++    if ((size_k & 127) != 0 || (size_n & 127) != 0) return false;
++
++    // Fast path for 6-bit wide N (e.g. lm_head): ks=1 with direct in-epilogue Hadamard-128 (zero partials!)
++    if (!half_k && K == 6 && size_n >= 32768)
++    {
++        int in_warps = size_m * (size_k >> 7);
++        reg_m16_had_in_kernel<<<(in_warps + 7) / 8, 256, 0, stream>>>(A_ptr, A_had_ptr, suh_ptr, size_m, size_k);
++        if (graph)
++        {
++            void* fn = (void*) reg_m16_had_in_kernel;
++            graph->record_param(fn, GP_gemm_A, 0);
++            graph->record_param(fn, GP_gemm_A_had, 1);
++            graph->record_param(fn, GP_gemm_B_suh, 2);
++            graph->record_param(fn, GP_end, 0);
++        }
++        int nb128 = size_n >> 7;
++        void* gemm_fn = nullptr;
++        if (c_fp32)
++        {
++            reg_m16_gemm_6bit_direct_kernel<true><<<nb128, 128, 0, stream>>>(
++                A_had_ptr, (const uint32_t*) B_ptr, C_ptr, svh_ptr, size_m, size_k, size_n
++            );
++            gemm_fn = (void*) reg_m16_gemm_6bit_direct_kernel<true>;
++        }
++        else
++        {
++            reg_m16_gemm_6bit_direct_kernel<false><<<nb128, 128, 0, stream>>>(
++                A_had_ptr, (const uint32_t*) B_ptr, C_ptr, svh_ptr, size_m, size_k, size_n
++            );
++            gemm_fn = (void*) reg_m16_gemm_6bit_direct_kernel<false>;
++        }
++        if (graph)
++        {
++            graph->record_param(gemm_fn, GP_gemm_A_had, 0);
++            graph->record_param(gemm_fn, GP_gemm_B_trellis, 1);
++            graph->record_param(gemm_fn, GP_gemm_C, 2);
++            graph->record_param(gemm_fn, GP_gemm_B_svh, 3);
++            graph->record_param(gemm_fn, GP_end, 0);
++        }
++        return true;
++    }
++
++    const bool supported_rate = (!half_k && (K == 3 || K == 4)) || (half_k && K == 3);
++    if (!supported_rate) return false;
++
++    // Pick wave-tuned (WARPS, WNT) tile config:
++    // - Wide N (>= 20480, e.g. gate_up) -> W4T4 (TILESIZE_N=256)
++    // - Medium/small N -> W2T4 (TILESIZE_N=128) for both K=4 and K=3
++    const bool use_w4t4 = (size_n >= 20480 && (size_n & 255) == 0);
++    const bool use_w4t2 = false;
++    const int tilesize_n = use_w4t4 ? 256 : 128;
++    const int warps = use_w4t4 ? 4 : 2;
++    const int nb = size_n / tilesize_n;
++    const int total_k_tiles = size_k >> 4;
++
++    const int target_blocks = use_w4t4 ? ((38 * num_sms) / 10)
++                            : (total_k_tiles >= 768 ? ((75 * num_sms) / 10) : (5 * num_sms));
++    int max_ks_ws = (int) (REG_M16_WS_FLOATS / ((size_t) size_m * size_n));
++    int ksplit = pick_ksplit(nb, total_k_tiles, target_blocks, max_ks_ws, 16);
++    if (ksplit < 1) return false;
++
++    float* partials = get_reg_m16_ws(device, (size_t) ksplit * size_m * size_n);
++    if (!partials) return false;
++
++    // 1. Input Hadamard
++    int in_warps = size_m * (size_k >> 7);
++    reg_m16_had_in_kernel<<<(in_warps + 7) / 8, 256, 0, stream>>>(A_ptr, A_had_ptr, suh_ptr, size_m, size_k);
++    if (graph)
++    {
++        void* fn = (void*) reg_m16_had_in_kernel;
++        graph->record_param(fn, GP_gemm_A, 0);
++        graph->record_param(fn, GP_gemm_A_had, 1);
++        graph->record_param(fn, GP_gemm_B_suh, 2);
++        graph->record_param(fn, GP_end, 0);
++    }
++
++    // 2. Register-staged warp-shuffle GEMM
++    const uint32_t* B32 = (const uint32_t*) B_ptr;
++    dim3 grid(nb, ksplit);
++    int threads = warps * 32;
++    void* gemm_fn = nullptr;
++    if (K == 4)
++    {
++        if (use_w4t4)
++        {
++            reg_m16_gemm_kernel<4, 4, 4, 2><<<grid, threads, 0, stream>>>(A_had_ptr, B32, partials, size_m, size_k, size_n, ksplit);
++            gemm_fn = (void*) reg_m16_gemm_kernel<4, 4, 4, 2>;
++        }
++        else
++        {
++            reg_m16_gemm_kernel<4, 2, 4, 4><<<grid, threads, 0, stream>>>(A_had_ptr, B32, partials, size_m, size_k, size_n, ksplit);
++            gemm_fn = (void*) reg_m16_gemm_kernel<4, 2, 4, 4>;
++        }
++    }
++    else if (half_k && K == 3)
++    {
++        if (use_w4t4)
++        {
++            reg_m16_gemm_kernel<3, 4, 4, 2, true><<<grid, threads, 0, stream>>>(A_had_ptr, B32, partials, size_m, size_k, size_n, ksplit);
++            gemm_fn = (void*) reg_m16_gemm_kernel<3, 4, 4, 2, true>;
++        }
++        else
++        {
++            reg_m16_gemm_kernel<3, 2, 4, 4, true><<<grid, threads, 0, stream>>>(A_had_ptr, B32, partials, size_m, size_k, size_n, ksplit);
++            gemm_fn = (void*) reg_m16_gemm_kernel<3, 2, 4, 4, true>;
++        }
++    }
++    else // K == 3, !half_k
++    {
++        if (use_w4t4)
++        {
++            reg_m16_gemm_kernel<3, 4, 4, 2><<<grid, threads, 0, stream>>>(A_had_ptr, B32, partials, size_m, size_k, size_n, ksplit);
++            gemm_fn = (void*) reg_m16_gemm_kernel<3, 4, 4, 2>;
++        }
++        else if (use_w4t2)
++        {
++            reg_m16_gemm_kernel<3, 4, 2, 4><<<grid, threads, 0, stream>>>(A_had_ptr, B32, partials, size_m, size_k, size_n, ksplit);
++            gemm_fn = (void*) reg_m16_gemm_kernel<3, 4, 2, 4>;
++        }
++        else
++        {
++            reg_m16_gemm_kernel<3, 2, 4, 4><<<grid, threads, 0, stream>>>(A_had_ptr, B32, partials, size_m, size_k, size_n, ksplit);
++            gemm_fn = (void*) reg_m16_gemm_kernel<3, 2, 4, 4>;
++        }
++    }
++    if (graph)
++    {
++        graph->record_param(gemm_fn, GP_gemm_A_had, 0);
++        graph->record_param(gemm_fn, GP_gemm_B_trellis, 1);
++        graph->record_param(gemm_fn, GP_end, 0);
++    }
++
++    // 3. Reduce partials + output Hadamard 128 + svh
++    int out_warps = size_m * (size_n >> 7);
++    void* red_fn = nullptr;
++    if (c_fp32)
++    {
++        reg_m16_reduce_had_out_kernel<true><<<(out_warps + 7) / 8, 256, 0, stream>>>(partials, C_ptr, svh_ptr, size_m, size_n, ksplit);
++        red_fn = (void*) reg_m16_reduce_had_out_kernel<true>;
++    }
++    else
++    {
++        reg_m16_reduce_had_out_kernel<false><<<(out_warps + 7) / 8, 256, 0, stream>>>(partials, C_ptr, svh_ptr, size_m, size_n, ksplit);
++        red_fn = (void*) reg_m16_reduce_had_out_kernel<false>;
++    }
++    if (graph)
++    {
++        graph->record_param(red_fn, GP_gemm_C, 1);
++        graph->record_param(red_fn, GP_gemm_B_svh, 2);
++        graph->record_param(red_fn, GP_end, 0);
++    }
++
++    return true;
++}
++
++// =================================================================================================
++// Multi-matrix (exl3_mgemm) register-staged warp-shuffle M<=16 kernels (gate+up, q+g, k+v, etc.)
++// =================================================================================================
++namespace {
++
++__global__ void reg_m16_mgemm_had_in_kernel
++(
++    const half* __restrict__ A,
++    half* __restrict__ A_had,
++    const half** __restrict__ suh_list,
++    int size_m,
++    int size_k
++)
++{
++    int j = blockIdx.y;
++    const half* suh = suh_list[j];
++    half* dst_had = A_had + (size_t) j * size_m * size_k;
++    int blocks_k = size_k >> 7;
++    int total_warps = size_m * blocks_k;
++    int w = blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5);
++    if (w >= total_warps) return;
++    int m = w / blocks_k;
++    int k0 = (w % blocks_k) << 7;
++    int lane = threadIdx.x & 31;
++    float4 v = load_h4_f4(A + m * size_k + k0 + (lane << 2));
++    float4 sc = load_h4_f4(suh + k0 + (lane << 2));
++    v.x *= sc.x; v.y *= sc.y; v.z *= sc.z; v.w *= sc.w;
++    reg_had128_f4(v, lane);
++    store_f4_h4(dst_had + m * size_k + k0 + (lane << 2), v);
++}
++
++template <int bits, int WARPS, int WNT, int MIN_CTA>
++__global__ __launch_bounds__(WARPS * 32, MIN_CTA)
++void reg_m16_mgemm_kernel
++(
++    const half* __restrict__ A_had,
++    const uint16_t** __restrict__ B_list,
++    float* __restrict__ partials,
++    int size_m,
++    int size_k,
++    int size_n,
++    int ksplit
++)
++{
++    constexpr int TWORDS = 8 * bits;
++    constexpr int TILESIZE_N = WARPS * WNT * 16;
++    constexpr int FRAGS_N = WNT * 2;
++    constexpr int KSTEP = 4;
++    constexpr int A_COLS = KSTEP * 2;
++    constexpr int A_SWIZ_MASK = A_COLS - 1;
++
++    __shared__ half sh_a[2][16 * (KSTEP * 16)];
++
++    const int tid = threadIdx.x;
++    const int warp_id = tid >> 5;
++    const int lane_id = tid & 31;
++
++    const int tile_n = blockIdx.x;
++    const int ks_id = blockIdx.y;
++    const int mat_j = blockIdx.z;
++    const int n0 = tile_n * TILESIZE_N;
++    if (n0 >= size_n) return;
++
++    const int total_k_tiles = size_k >> 4;
++    const int k_beg = (total_k_tiles * ks_id) / ksplit;
++    const int k_end = (total_k_tiles * (ks_id + 1)) / ksplit;
++    if (k_beg >= k_end) return;
++
++    const half* A = A_had + (size_t) mat_j * size_m * size_k;
++    const uint32_t* B32 = (const uint32_t*) B_list[mat_j];
++
++    int src_a = 0, src_b = 0, s0 = 0;
++    if constexpr (bits == 3)
++    {
++        const int t_offset = lane_id << 3;
++        const int b1 = (t_offset + 257) * 3;
++        const int b0 = b1 - 16;
++        const int b2 = b1 + 21;
++        src_a = (b0 >> 5) >= 24 ? (b0 >> 5) - 24 : (b0 >> 5);
++        src_b = ((b2 - 1) >> 5) >= 24 ? ((b2 - 1) >> 5) - 24 : ((b2 - 1) >> 5);
++        s0 = (-b2) & 31;
++    }
++
++    const int ntiles_full = size_n >> 4;
++    const size_t b_k_stride = (size_t) ntiles_full * TWORDS;
++    const int warp_nt0 = tile_n * (WARPS * WNT) + warp_id * WNT;
++    const uint32_t* bp_base = B32 + (size_t) warp_nt0 * TWORDS + lane_id;
++
++    auto load_a_chunk = [&] (int k_tile0, int buf)
++    {
++        int4* dst = (int4*) sh_a[buf];
++        constexpr int n_int4 = 16 * A_COLS;
++        int rem_k = (k_end - k_tile0) << 4;
++        for (int idx = tid; idx < n_int4; idx += WARPS * 32)
++        {
++            int m = idx >> 3;
++            int c = idx & A_SWIZ_MASK;
++            int c_swiz = c ^ (m & A_SWIZ_MASK);
++            if (m < size_m && (c << 3) < rem_k)
++            {
++                cp_async(dst + m * A_COLS + c_swiz, (const int4*) (A + m * size_k + (k_tile0 << 4)) + c);
++            }
++            else
++            {
++                dst[m * A_COLS + c_swiz] = make_int4(0, 0, 0, 0);
++            }
++        }
++        cp_async_fence();
++    };
++
++    auto ld_b_tile = [&] (int k_tile, uint32_t (&reg)[WNT])
++    {
++        const uint32_t* p = bp_base + (size_t) k_tile * b_k_stride;
++        #pragma unroll
++        for (int w = 0; w < WNT; ++w)
++        {
++            if constexpr (bits == 3) reg[w] = (lane_id < 24) ? __ldcs(p + w * TWORDS) : 0u;
++            else                     reg[w] = __ldcs(p + w * TWORDS);
++        }
++    };
++
++    const int ld_r = (lane_id & 7) + (((lane_id >> 3) & 1) << 3);
++    const int ld_c0 = (lane_id >> 4);
++
++    FragC frag_c[FRAGS_N];
++    #pragma unroll
++    for (int n = 0; n < FRAGS_N; ++n) frag_c[n] = {};
++    FragC_h frag_c_h[FRAGS_N];
++    #pragma unroll
++    for (int n = 0; n < FRAGS_N; ++n) frag_c_h[n] = {};
++
++    auto fold_h = [&] ()
++    {
++        #pragma unroll
++        for (int n = 0; n < FRAGS_N; ++n)
++        {
++            float2 f0 = __half22float2(frag_c_h[n][0]);
++            float2 f1 = __half22float2(frag_c_h[n][1]);
++            frag_c[n][0] += f0.x; frag_c[n][1] += f0.y;
++            frag_c[n][2] += f1.x; frag_c[n][3] += f1.y;
++            frag_c_h[n] = {};
++        }
++    };
++
++    load_a_chunk(k_beg, 0);
++    uint32_t b_cur[WNT], b_nxt[WNT];
++    ld_b_tile(k_beg, b_cur);
++
++    int abuf = 0;
++    int chunks_done = 0;
++    for (int kc = k_beg; kc < k_end; kc += KSTEP)
++    {
++        int next_kc = kc + KSTEP;
++        if (next_kc < k_end) load_a_chunk(next_kc, abuf ^ 1);
++        else cp_async_fence();
++        cp_async_wait<1>();
++        __syncthreads();
++
++        const int4* cur_a4 = (const int4*) sh_a[abuf];
++        int sub_end = (kc + KSTEP < k_end) ? KSTEP : (k_end - kc);
++
++        #pragma unroll
++        for (int s = 0; s < KSTEP; ++s)
++        {
++            if (s >= sub_end) break;
++            int k_cur = kc + s;
++            if (k_cur + 1 < k_end) ld_b_tile(k_cur + 1, b_nxt);
++
++            int c = (s << 1) + ld_c0;
++            int c_swiz = c ^ (ld_r & A_SWIZ_MASK);
++            FragA fa;
++            ldsm4(fa, cur_a4 + ld_r * A_COLS + c_swiz);
++
++            #pragma unroll
++            for (int w = 0; w < WNT; ++w)
++            {
++                FragB fb0, fb1;
++                if constexpr (bits == 3) dq8_3bits_reg(b_cur[w], src_a, src_b, s0, fb0, fb1);
++                else                     dq8_4bits_reg(b_cur[w], lane_id, fb0, fb1);
++                ptx_mma_m16n8k16(fa, fb0, frag_c_h[2 * w]);
++                ptx_mma_m16n8k16(fa, fb1, frag_c_h[2 * w + 1]);
++            }
++            #pragma unroll
++            for (int w = 0; w < WNT; ++w) b_cur[w] = b_nxt[w];
++        }
++        __syncthreads();
++        abuf ^= 1;
++        chunks_done++;
++        if ((chunks_done & 3) == 0) fold_h();
++    }
++    fold_h();
++
++    const int r0 = lane_id >> 2;
++    const int r1 = r0 + 8;
++    const int c0 = (lane_id & 3) << 1;
++    const int n_warp_off = n0 + warp_id * WNT * 16;
++    float* pbase = partials + ((size_t) mat_j * ksplit + ks_id) * size_m * size_n;
++    if (r0 < size_m)
++    {
++        #pragma unroll
++        for (int n = 0; n < FRAGS_N; ++n)
++        {
++            float* dst = pbase + r0 * size_n + n_warp_off + n * 8 + c0;
++            dst[0] = frag_c[n][0];
++            dst[1] = frag_c[n][1];
++        }
++    }
++    if (r1 < size_m)
++    {
++        #pragma unroll
++        for (int n = 0; n < FRAGS_N; ++n)
++        {
++            float* dst = pbase + r1 * size_n + n_warp_off + n * 8 + c0;
++            dst[0] = frag_c[n][2];
++            dst[1] = frag_c[n][3];
++        }
++    }
++}
++
++template <bool c_fp32>
++__global__ void reg_m16_mgemm_reduce_had_out_kernel
++(
++    const float* __restrict__ partials,
++    void* __restrict__ C,
++    const half** __restrict__ svh_list,
++    int size_m,
++    int size_n,
++    int ksplit
++)
++{
++    int mat_j = blockIdx.y;
++    const half* svh = svh_list[mat_j];
++    const float* p_mat = partials + (size_t) mat_j * ksplit * size_m * size_n;
++
++    int w = blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5);
++    int nb128 = size_n >> 7;
++    if (w >= size_m * nb128) return;
++    int m = w / nb128;
++    int col = (w % nb128) << 7;
++    int lane = threadIdx.x & 31;
++
++    float acc0 = 0.0f, acc1 = 0.0f, acc2 = 0.0f, acc3 = 0.0f;
++    for (int ks = 0; ks < ksplit; ++ks)
++    {
++        const float4 v = *(const float4*) (p_mat + ((size_t) ks * size_m + m) * size_n + col + (lane << 2));
++        acc0 += v.x; acc1 += v.y; acc2 += v.z; acc3 += v.w;
++    }
++
++    float4 v = make_float4(acc0, acc1, acc2, acc3);
++    reg_had128_f4(v, lane);
++    float4 sc = load_h4_f4(svh + col + (lane << 2));
++    v.x *= sc.x; v.y *= sc.y; v.z *= sc.z; v.w *= sc.w;
++    if constexpr (c_fp32)
++        *(float4*) (((float*) C) + ((size_t) mat_j * size_m + m) * size_n + col + (lane << 2)) = v;
++    else
++        store_f4_h4(((half*) C) + ((size_t) mat_j * size_m + m) * size_n + col + (lane << 2), v);
++}
++
++// =================================================================================================
++// Fused GatedMLP (gate+up -> Hadamard -> SiLU*up -> down_suh -> Hadamard -> down) M<=16 pipeline!
++// =================================================================================================
++
++__global__ void reg_m16_mlp_had_in_gu_kernel
++(
++    const half* __restrict__ x,
++    half* __restrict__ guh,
++    const half* __restrict__ suh_g,
++    const half* __restrict__ suh_u,
++    int size_m,
++    int hidden_size
++)
++{
++    int blocks_k = hidden_size >> 7;
++    int total_warps = size_m * blocks_k;
++    int w = blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5);
++    if (w >= total_warps) return;
++    int m = w / blocks_k;
++    int k0 = (w % blocks_k) << 7;
++    int lane = threadIdx.x & 31;
++    int off = m * hidden_size + k0 + (lane << 2);
++
++    // Read x ONCE for both gate and up!
++    float4 xv = load_h4_f4(x + off);
++    float4 sg = load_h4_f4(suh_g + k0 + (lane << 2));
++    float4 su = load_h4_f4(suh_u + k0 + (lane << 2));
++
++    float4 vg = make_float4(xv.x * sg.x, xv.y * sg.y, xv.z * sg.z, xv.w * sg.w);
++    reg_had128_f4(vg, lane);
++    store_f4_h4(guh + off, vg);
++
++    float4 vu = make_float4(xv.x * su.x, xv.y * su.y, xv.z * su.z, xv.w * su.w);
++    reg_had128_f4(vu, lane);
++    store_f4_h4(guh + (size_t) size_m * hidden_size + off, vu);
++}
++
++template <int bits, int WARPS, int WNT, int MIN_CTA>
++__global__ __launch_bounds__(WARPS * 32, MIN_CTA)
++void reg_m16_mlp_gemm_gu_kernel
++(
++    const half* __restrict__ guh,
++    const uint32_t* __restrict__ B_gate,
++    const uint32_t* __restrict__ B_up,
++    float* __restrict__ partials,
++    int size_m,
++    int size_k,
++    int size_n,
++    int ksplit
++)
++{
++    constexpr int TWORDS = 8 * bits;
++    constexpr int TILESIZE_N = WARPS * WNT * 16;
++    constexpr int FRAGS_N = WNT * 2;
++    constexpr int KSTEP = 4;
++    constexpr int A_COLS = KSTEP * 2;
++    constexpr int A_SWIZ_MASK = A_COLS - 1;
++
++    __shared__ half sh_a[2][16 * (KSTEP * 16)];
++
++    const int tid = threadIdx.x;
++    const int warp_id = tid >> 5;
++    const int lane_id = tid & 31;
++
++    const int tile_n = blockIdx.x;
++    const int ks_id = blockIdx.y;
++    const int mat_j = blockIdx.z; // 0 = gate, 1 = up
++    const int n0 = tile_n * TILESIZE_N;
++    if (n0 >= size_n) return;
++
++    const int total_k_tiles = size_k >> 4;
++    const int k_beg = (total_k_tiles * ks_id) / ksplit;
++    const int k_end = (total_k_tiles * (ks_id + 1)) / ksplit;
++    if (k_beg >= k_end) return;
++
++    const half* A = guh + (size_t) mat_j * size_m * size_k;
++    const uint32_t* B32 = (mat_j == 0) ? B_gate : B_up;
++
++    int src_a = 0, src_b = 0, s0 = 0;
++    if constexpr (bits == 3)
++    {
++        const int t_offset = lane_id << 3;
++        const int b1 = (t_offset + 257) * 3;
++        const int b0 = b1 - 16;
++        const int b2 = b1 + 21;
++        src_a = (b0 >> 5) >= 24 ? (b0 >> 5) - 24 : (b0 >> 5);
++        src_b = ((b2 - 1) >> 5) >= 24 ? ((b2 - 1) >> 5) - 24 : ((b2 - 1) >> 5);
++        s0 = (-b2) & 31;
++    }
++
++    const int ntiles_full = size_n >> 4;
++    const size_t b_k_stride = (size_t) ntiles_full * TWORDS;
++    const int warp_nt0 = tile_n * (WARPS * WNT) + warp_id * WNT;
++    const uint32_t* bp_base = B32 + (size_t) warp_nt0 * TWORDS + lane_id;
++
++    auto load_a_chunk = [&] (int k_tile0, int buf)
++    {
++        int4* dst = (int4*) sh_a[buf];
++        constexpr int n_int4 = 16 * A_COLS;
++        int rem_k = (k_end - k_tile0) << 4;
++        for (int idx = tid; idx < n_int4; idx += WARPS * 32)
++        {
++            int m = idx >> 3;
++            int c = idx & A_SWIZ_MASK;
++            int c_swiz = c ^ (m & A_SWIZ_MASK);
++            if (m < size_m && (c << 3) < rem_k)
++                cp_async(dst + m * A_COLS + c_swiz, (const int4*) (A + m * size_k + (k_tile0 << 4)) + c);
++            else
++                dst[m * A_COLS + c_swiz] = make_int4(0, 0, 0, 0);
++        }
++        cp_async_fence();
++    };
++
++    auto ld_b_tile = [&] (int k_tile, uint32_t (&reg)[WNT])
++    {
++        const uint32_t* p = bp_base + (size_t) k_tile * b_k_stride;
++        #pragma unroll
++        for (int w = 0; w < WNT; ++w)
++        {
++            if constexpr (bits == 3) reg[w] = (lane_id < 24) ? __ldcs(p + w * TWORDS) : 0u;
++            else                     reg[w] = __ldcs(p + w * TWORDS);
++        }
++    };
++
++    const int ld_r = (lane_id & 7) + (((lane_id >> 3) & 1) << 3);
++    const int ld_c0 = (lane_id >> 4);
++
++    FragC frag_c[FRAGS_N];
++    #pragma unroll
++    for (int n = 0; n < FRAGS_N; ++n) frag_c[n] = {};
++    FragC_h frag_c_h[FRAGS_N];
++    #pragma unroll
++    for (int n = 0; n < FRAGS_N; ++n) frag_c_h[n] = {};
++
++    auto fold_h = [&] ()
++    {
++        #pragma unroll
++        for (int n = 0; n < FRAGS_N; ++n)
++        {
++            float2 f0 = __half22float2(frag_c_h[n][0]);
++            float2 f1 = __half22float2(frag_c_h[n][1]);
++            frag_c[n][0] += f0.x; frag_c[n][1] += f0.y;
++            frag_c[n][2] += f1.x; frag_c[n][3] += f1.y;
++            frag_c_h[n] = {};
++        }
++    };
++
++    load_a_chunk(k_beg, 0);
++    uint32_t b_cur[WNT], b_nxt[WNT];
++    ld_b_tile(k_beg, b_cur);
++
++    int abuf = 0;
++    int chunks_done = 0;
++    for (int kc = k_beg; kc < k_end; kc += KSTEP)
++    {
++        int next_kc = kc + KSTEP;
++        if (next_kc < k_end) load_a_chunk(next_kc, abuf ^ 1);
++        else cp_async_fence();
++        cp_async_wait<1>();
++        __syncthreads();
++
++        const int4* cur_a4 = (const int4*) sh_a[abuf];
++        int sub_end = (kc + KSTEP < k_end) ? KSTEP : (k_end - kc);
++
++        #pragma unroll
++        for (int s = 0; s < KSTEP; ++s)
++        {
++            if (s >= sub_end) break;
++            int k_cur = kc + s;
++            if (k_cur + 1 < k_end) ld_b_tile(k_cur + 1, b_nxt);
++
++            int c = (s << 1) + ld_c0;
++            int c_swiz = c ^ (ld_r & A_SWIZ_MASK);
++            FragA fa;
++            ldsm4(fa, cur_a4 + ld_r * A_COLS + c_swiz);
++
++            #pragma unroll
++            for (int w = 0; w < WNT; ++w)
++            {
++                FragB fb0, fb1;
++                if constexpr (bits == 3) dq8_3bits_reg(b_cur[w], src_a, src_b, s0, fb0, fb1);
++                else                     dq8_4bits_reg(b_cur[w], lane_id, fb0, fb1);
++                ptx_mma_m16n8k16(fa, fb0, frag_c_h[2 * w]);
++                ptx_mma_m16n8k16(fa, fb1, frag_c_h[2 * w + 1]);
++            }
++            #pragma unroll
++            for (int w = 0; w < WNT; ++w) b_cur[w] = b_nxt[w];
++        }
++        __syncthreads();
++        abuf ^= 1;
++        chunks_done++;
++        if ((chunks_done & 3) == 0) fold_h();
++    }
++    fold_h();
++
++    const int r0 = lane_id >> 2;
++    const int r1 = r0 + 8;
++    const int c0 = (lane_id & 3) << 1;
++    const int n_warp_off = n0 + warp_id * WNT * 16;
++    float* pbase = partials + ((size_t) mat_j * ksplit + ks_id) * size_m * size_n;
++    if (r0 < size_m)
++    {
++        #pragma unroll
++        for (int n = 0; n < FRAGS_N; ++n)
++        {
++            float* dst = pbase + r0 * size_n + n_warp_off + n * 8 + c0;
++            dst[0] = frag_c[n][0];
++            dst[1] = frag_c[n][1];
++        }
++    }
++    if (r1 < size_m)
++    {
++        #pragma unroll
++        for (int n = 0; n < FRAGS_N; ++n)
++        {
++            float* dst = pbase + r1 * size_n + n_warp_off + n * 8 + c0;
++            dst[0] = frag_c[n][2];
++            dst[1] = frag_c[n][3];
++        }
++    }
++}
++
++// FUSED: reduce(gate) -> had128 -> svh_g  +  reduce(up) -> had128 -> svh_u  ->  silu(g)*u  ->  suh_down -> had128 -> down_xh!
++// Eliminates g2, u2, a DRAM writes/reads AND 3 kernel launches per layer!
++__global__ void reg_m16_mlp_bridge_silu_kernel
++(
++    const float* __restrict__ partials,
++    const half* __restrict__ svh_g,
++    const half* __restrict__ svh_u,
++    const half* __restrict__ suh_d,
++    half* __restrict__ down_xh,
++    int size_m,
++    int interm_size,
++    int ksplit
++)
++{
++    int w = blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5);
++    int nb128 = interm_size >> 7;
++    if (w >= size_m * nb128) return;
++    int m = w / nb128;
++    int col = (w % nb128) << 7;
++    int lane = threadIdx.x & 31;
++    int lane_col = col + (lane << 2);
++
++    const float* pg = partials;
++    const float* pu = partials + (size_t) ksplit * size_m * interm_size;
++
++    float4 g = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
++    float4 u = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
++    for (int ks = 0; ks < ksplit; ++ks)
++    {
++        size_t off = ((size_t) ks * size_m + m) * interm_size + lane_col;
++        float4 vg = *(const float4*) (pg + off);
++        float4 vu = *(const float4*) (pu + off);
++        g.x += vg.x; g.y += vg.y; g.z += vg.z; g.w += vg.w;
++        u.x += vu.x; u.y += vu.y; u.z += vu.z; u.w += vu.w;
++    }
++
++    reg_had128_f4(g, lane);
++    float4 sg = load_h4_f4(svh_g + lane_col);
++    g.x *= sg.x; g.y *= sg.y; g.z *= sg.z; g.w *= sg.w;
++
++    reg_had128_f4(u, lane);
++    float4 su = load_h4_f4(svh_u + lane_col);
++    u.x *= su.x; u.y *= su.y; u.z *= su.z; u.w *= su.w;
++
++    // SiLU(g) * u (round to fp16 matching unfused silu_mul->fp16 path? FP32 is even cleaner & higher precision!)
++    float4 a;
++    a.x = (g.x / (1.0f + __expf(-g.x))) * u.x;
++    a.y = (g.y / (1.0f + __expf(-g.y))) * u.y;
++    a.z = (g.z / (1.0f + __expf(-g.z))) * u.z;
++    a.w = (g.w / (1.0f + __expf(-g.w))) * u.w;
++
++    // Immediately apply down->suh and input Hadamard 128 into down_xh!
++    float4 sd = load_h4_f4(suh_d + lane_col);
++    a.x *= sd.x; a.y *= sd.y; a.z *= sd.z; a.w *= sd.w;
++    reg_had128_f4(a, lane);
++    store_f4_h4(down_xh + m * interm_size + lane_col, a);
++}
++
++} // namespace
++
++bool exl3_mlp_reg_m16_try_launch
++(
++    const half* x_ptr,
++    const uint16_t* B_gate,
++    const half* suh_gate,
++    const half* svh_gate,
++    const uint16_t* B_up,
++    const half* suh_up,
++    const half* svh_up,
++    const uint16_t* B_down,
++    const half* suh_down,
++    const half* svh_down,
++    half* guh_ptr,
++    half* down_xh_ptr,
++    void* d_ptr,
++    int size_m,
++    int hidden_size,
++    int interm_size,
++    int K_gate,
++    int K_up,
++    int K_down,
++    bool c_fp32,
++    int device,
++    cudaStream_t stream,
++    Graph* graph
++)
++{
++    if (!exl3_gemm_reg_m16_enabled()) return false;
++    int cc = DevCtx::instance().get_cc(device);
++    if (cc != CC_AMPERE) return false;
++    if (size_m < 3 || size_m > 16) return false;
++    if (K_gate != K_up || (K_gate != 3 && K_gate != 4) || (K_down != 3 && K_down != 4)) return false;
++    if ((hidden_size & 127) != 0 || (interm_size & 255) != 0) return false;
++
++    int num_sms = DevCtx::instance().get_num_sms(device);
++
++    // Stage A: gate+up fused W4T4 (TILESIZE_N = 256) — target ~3.8 waves (ks=2 on 82 SMs -> 312 blocks, 762 GB/s)
++    const int nb_gu = interm_size / 256;
++    const int total_nb_gu = nb_gu * 2;
++    int max_ks_gu_ws = (int) (REG_M16_WS_FLOATS / ((size_t) 2 * size_m * interm_size));
++    int ks_gu = pick_ksplit(total_nb_gu, hidden_size >> 4, (38 * num_sms) / 10, max_ks_gu_ws, 16);
++    if (ks_gu < 1) return false;
++
++    // Stage B: down (W2T4 for BOTH K=4 and K=3; TILESIZE_N = 128) — target ~7.5 waves for large K (ks=12 on 82 SMs)
++    const int nb_d = hidden_size / 128;
++    const int total_k_d = interm_size >> 4;
++    int max_ks_d_ws = (int) (REG_M16_WS_FLOATS / ((size_t) size_m * hidden_size));
++    int target_d = (total_k_d >= 768) ? ((75 * num_sms) / 10) : (5 * num_sms);
++    int ks_d = pick_ksplit(nb_d, total_k_d, target_d, max_ks_d_ws, 16);
++    if (ks_d < 1) return false;
++
++    size_t need_ws = MAX((size_t) 2 * ks_gu * size_m * interm_size, (size_t) ks_d * size_m * hidden_size);
++    float* partials = get_reg_m16_ws(device, need_ws);
++    if (!partials) return false;
++
++    // 1. Input Hadamard for gate & up together (reads x once!)
++    int in_warps = size_m * (hidden_size >> 7);
++    reg_m16_mlp_had_in_gu_kernel<<<(in_warps + 7) / 8, 256, 0, stream>>>(
++        x_ptr, guh_ptr, suh_gate, suh_up, size_m, hidden_size
++    );
++    if (graph)
++    {
++        void* fn = (void*) reg_m16_mlp_had_in_gu_kernel;
++        graph->record_param(fn, GP_gemm_A, 0);
++        graph->record_param(fn, GP_end, 0);
++    }
++
++    // 2. Fused gate+up W4T4 GEMM (312 blocks = 3.80 full waves!)
++    dim3 grid_gu(nb_gu, ks_gu, 2);
++    if (K_gate == 4)
++        reg_m16_mlp_gemm_gu_kernel<4, 4, 4, 2><<<grid_gu, 128, 0, stream>>>(
++            guh_ptr, (const uint32_t*) B_gate, (const uint32_t*) B_up, partials, size_m, hidden_size, interm_size, ks_gu
++        );
++    else
++        reg_m16_mlp_gemm_gu_kernel<3, 4, 4, 2><<<grid_gu, 128, 0, stream>>>(
++            guh_ptr, (const uint32_t*) B_gate, (const uint32_t*) B_up, partials, size_m, hidden_size, interm_size, ks_gu
++        );
++
++    // 3. Fused bridge: reduce_had(gate) + reduce_had(up) + silu_mul + down_suh + had_in(down) -> down_xh!
++    int mid_warps = size_m * (interm_size >> 7);
++    reg_m16_mlp_bridge_silu_kernel<<<(mid_warps + 7) / 8, 256, 0, stream>>>(
++        partials, svh_gate, svh_up, suh_down, down_xh_ptr, size_m, interm_size, ks_gu
++    );
++
++    // 4. Down GEMM directly on down_xh (W2T4 beats W4T2 on both 4-bit and 3-bit at ks=12!)
++    dim3 grid_d(nb_d, ks_d);
++    if (K_down == 4)
++        reg_m16_gemm_kernel<4, 2, 4, 4><<<grid_d, 64, 0, stream>>>(
++            down_xh_ptr, (const uint32_t*) B_down, partials, size_m, interm_size, hidden_size, ks_d
++        );
++    else
++        reg_m16_gemm_kernel<3, 2, 4, 4><<<grid_d, 64, 0, stream>>>(
++            down_xh_ptr, (const uint32_t*) B_down, partials, size_m, interm_size, hidden_size, ks_d
++        );
++
++    // 5. Reduce partials + output Hadamard 128 -> d!
++    int out_warps = size_m * (hidden_size >> 7);
++    void* red_fn = nullptr;
++    if (c_fp32)
++    {
++        reg_m16_reduce_had_out_kernel<true><<<(out_warps + 7) / 8, 256, 0, stream>>>(
++            partials, d_ptr, svh_down, size_m, hidden_size, ks_d
++        );
++        red_fn = (void*) reg_m16_reduce_had_out_kernel<true>;
++    }
++    else
++    {
++        reg_m16_reduce_had_out_kernel<false><<<(out_warps + 7) / 8, 256, 0, stream>>>(
++            partials, d_ptr, svh_down, size_m, hidden_size, ks_d
++        );
++        red_fn = (void*) reg_m16_reduce_had_out_kernel<false>;
++    }
++    if (graph)
++    {
++        graph->record_param(red_fn, GP_gemm_C, 1);
++        graph->record_param(red_fn, GP_end, 0);
++    }
++
++    return true;
++}
++
++namespace {
++
++__global__ void reg_m16_mgemm_had_in_sliced_kernel
++(
++    const half* __restrict__ A,
++    half* __restrict__ A_had,
++    const half** __restrict__ suh_list,
++    int size_m,
++    int size_k,
++    int num_had_src
++)
++{
++    int blocks_k = size_k >> 7;
++    int total_warps = size_m * blocks_k;
++    int w = blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5);
++    if (w >= total_warps) return;
++    int m = w / blocks_k;
++    int k0 = (w % blocks_k) << 7;
++    int lane = threadIdx.x & 31;
++    int off = m * size_k + k0 + (lane << 2);
++    size_t slab_stride = (size_t) size_m * size_k;
++    float4 xv = load_h4_f4(A + off);
++    for (int j = 0; j < num_had_src; ++j)
++    {
++        float4 sc = load_h4_f4(suh_list[j] + k0 + (lane << 2));
++        float4 v = make_float4(xv.x * sc.x, xv.y * sc.y, xv.z * sc.z, xv.w * sc.w);
++        reg_had128_f4(v, lane);
++        store_f4_h4(A_had + (size_t) j * slab_stride + off, v);
++    }
++}
++
++template <int bits, int WARPS, int WNT, int MIN_CTA>
++__global__ __launch_bounds__(WARPS * 32, MIN_CTA)
++void reg_m16_mgemm_sliced_kernel
++(
++    const half* __restrict__ A_had,
++    const uint16_t** __restrict__ B_list,
++    const int* __restrict__ n_stride_list,
++    const int* __restrict__ had_src_list,
++    float* __restrict__ partials,
++    int size_m,
++    int size_k,
++    int size_n,
++    int ksplit
++)
++{
++    constexpr int TWORDS = 8 * bits;
++    constexpr int TILESIZE_N = WARPS * WNT * 16;
++    constexpr int FRAGS_N = WNT * 2;
++    constexpr int KSTEP = 4;
++    constexpr int A_COLS = KSTEP * 2;
++    constexpr int A_SWIZ_MASK = A_COLS - 1;
++
++    __shared__ half sh_a[2][16 * (KSTEP * 16)];
++
++    const int tid = threadIdx.x;
++    const int warp_id = tid >> 5;
++    const int lane_id = tid & 31;
++
++    const int tile_n = blockIdx.x;
++    const int ks_id = blockIdx.y;
++    const int slice_j = blockIdx.z;
++    const int n0 = tile_n * TILESIZE_N;
++    if (n0 >= size_n) return;
++
++    const int total_k_tiles = size_k >> 4;
++    const int k_beg = (total_k_tiles * ks_id) / ksplit;
++    const int k_end = (total_k_tiles * (ks_id + 1)) / ksplit;
++    if (k_beg >= k_end) return;
++
++    const int src = had_src_list[slice_j];
++    const half* A = A_had + (size_t) src * size_m * size_k;
++    const uint32_t* B32 = (const uint32_t*) B_list[slice_j];
++    const int stride_n = n_stride_list[slice_j];
++
++    int src_a = 0, src_b = 0, s0 = 0;
++    if constexpr (bits == 3)
++    {
++        const int t_offset = lane_id << 3;
++        const int b1 = (t_offset + 257) * 3;
++        const int b0 = b1 - 16;
++        const int b2 = b1 + 21;
++        src_a = (b0 >> 5) >= 24 ? (b0 >> 5) - 24 : (b0 >> 5);
++        src_b = ((b2 - 1) >> 5) >= 24 ? ((b2 - 1) >> 5) - 24 : ((b2 - 1) >> 5);
++        s0 = (-b2) & 31;
++    }
++
++    const size_t b_k_stride = (size_t) (stride_n >> 4) * TWORDS;
++    const int warp_nt0 = tile_n * (WARPS * WNT) + warp_id * WNT;
++    const uint32_t* bp_base = B32 + (size_t) warp_nt0 * TWORDS + lane_id;
++
++    auto load_a_chunk = [&] (int k_tile0, int buf)
++    {
++        int4* dst = (int4*) sh_a[buf];
++        constexpr int n_int4 = 16 * A_COLS;
++        int rem_k = (k_end - k_tile0) << 4;
++        for (int idx = tid; idx < n_int4; idx += WARPS * 32)
++        {
++            int m = idx >> 3;
++            int c = idx & A_SWIZ_MASK;
++            int c_swiz = c ^ (m & A_SWIZ_MASK);
++            if (m < size_m && (c << 3) < rem_k)
++                cp_async(dst + m * A_COLS + c_swiz, (const int4*) (A + m * size_k + (k_tile0 << 4)) + c);
++            else
++                dst[m * A_COLS + c_swiz] = make_int4(0, 0, 0, 0);
++        }
++        cp_async_fence();
++    };
++
++    auto ld_b_tile = [&] (int k_tile, uint32_t (&reg)[WNT])
++    {
++        const uint32_t* p = bp_base + (size_t) k_tile * b_k_stride;
++        #pragma unroll
++        for (int w = 0; w < WNT; ++w)
++        {
++            if constexpr (bits == 3) reg[w] = (lane_id < 24) ? __ldcs(p + w * TWORDS) : 0u;
++            else                     reg[w] = __ldcs(p + w * TWORDS);
++        }
++    };
++
++    const int ld_r = (lane_id & 7) + (((lane_id >> 3) & 1) << 3);
++    const int ld_c0 = (lane_id >> 4);
++
++    FragC frag_c[FRAGS_N];
++    #pragma unroll
++    for (int n = 0; n < FRAGS_N; ++n) frag_c[n] = {};
++    FragC_h frag_c_h[FRAGS_N];
++    #pragma unroll
++    for (int n = 0; n < FRAGS_N; ++n) frag_c_h[n] = {};
++
++    auto fold_h = [&] ()
++    {
++        #pragma unroll
++        for (int n = 0; n < FRAGS_N; ++n)
++        {
++            float2 f0 = __half22float2(frag_c_h[n][0]);
++            float2 f1 = __half22float2(frag_c_h[n][1]);
++            frag_c[n][0] += f0.x; frag_c[n][1] += f0.y;
++            frag_c[n][2] += f1.x; frag_c[n][3] += f1.y;
++            frag_c_h[n] = {};
++        }
++    };
++
++    load_a_chunk(k_beg, 0);
++    uint32_t b_cur[WNT], b_nxt[WNT];
++    ld_b_tile(k_beg, b_cur);
++
++    int abuf = 0;
++    int chunks_done = 0;
++    for (int kc = k_beg; kc < k_end; kc += KSTEP)
++    {
++        int next_kc = kc + KSTEP;
++        if (next_kc < k_end) load_a_chunk(next_kc, abuf ^ 1);
++        else cp_async_fence();
++        cp_async_wait<1>();
++        __syncthreads();
++
++        const int4* cur_a4 = (const int4*) sh_a[abuf];
++        int sub_end = (kc + KSTEP < k_end) ? KSTEP : (k_end - kc);
++
++        #pragma unroll
++        for (int s = 0; s < KSTEP; ++s)
++        {
++            if (s >= sub_end) break;
++            int k_cur = kc + s;
++            if (k_cur + 1 < k_end) ld_b_tile(k_cur + 1, b_nxt);
++
++            int c = (s << 1) + ld_c0;
++            int c_swiz = c ^ (ld_r & A_SWIZ_MASK);
++            FragA fa;
++            ldsm4(fa, cur_a4 + ld_r * A_COLS + c_swiz);
++
++            #pragma unroll
++            for (int w = 0; w < WNT; ++w)
++            {
++                FragB fb0, fb1;
++                if constexpr (bits == 3) dq8_3bits_reg(b_cur[w], src_a, src_b, s0, fb0, fb1);
++                else                     dq8_4bits_reg(b_cur[w], lane_id, fb0, fb1);
++                ptx_mma_m16n8k16(fa, fb0, frag_c_h[2 * w]);
++                ptx_mma_m16n8k16(fa, fb1, frag_c_h[2 * w + 1]);
++            }
++            #pragma unroll
++            for (int w = 0; w < WNT; ++w) b_cur[w] = b_nxt[w];
++        }
++        __syncthreads();
++        abuf ^= 1;
++        chunks_done++;
++        if ((chunks_done & 3) == 0) fold_h();
++    }
++    fold_h();
++
++    const int r0 = lane_id >> 2;
++    const int r1 = r0 + 8;
++    const int c0 = (lane_id & 3) << 1;
++    const int n_warp_off = n0 + warp_id * WNT * 16;
++    float* pbase = partials + ((size_t) slice_j * ksplit + ks_id) * size_m * size_n;
++    if (r0 < size_m)
++    {
++        #pragma unroll
++        for (int n = 0; n < FRAGS_N; ++n)
++        {
++            float* dst = pbase + r0 * size_n + n_warp_off + n * 8 + c0;
++            dst[0] = frag_c[n][0];
++            dst[1] = frag_c[n][1];
++        }
++    }
++    if (r1 < size_m)
++    {
++        #pragma unroll
++        for (int n = 0; n < FRAGS_N; ++n)
++        {
++            float* dst = pbase + r1 * size_n + n_warp_off + n * 8 + c0;
++            dst[0] = frag_c[n][2];
++            dst[1] = frag_c[n][3];
++        }
++    }
++}
++
++template <bool c_fp32>
++__global__ void reg_m16_mgemm_sliced_reduce_had_out_kernel
++(
++    const float* __restrict__ partials,
++    const uintptr_t* __restrict__ c_list,
++    const int* __restrict__ n_stride_list,
++    const half** __restrict__ svh_list,
++    int size_m,
++    int size_n,
++    int bszm_out,
++    int ksplit
++)
++{
++    int nb128 = size_n >> 7;
++    int per_slice = size_m * nb128;
++    int total_warps = bszm_out * per_slice;
++    int w = blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5);
++    if (w >= total_warps) return;
++    int slice_j = w / per_slice;
++    int rem = w - slice_j * per_slice;
++    int m = rem / nb128;
++    int col = (rem % nb128) << 7;
++    int lane = threadIdx.x & 31;
++
++    const float* p_slice = partials + (size_t) slice_j * ksplit * size_m * size_n;
++    float4 v = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
++    for (int ks = 0; ks < ksplit; ++ks)
++    {
++        float4 p = *(const float4*) (p_slice + ((size_t) ks * size_m + m) * size_n + col + (lane << 2));
++        v.x += p.x; v.y += p.y; v.z += p.z; v.w += p.w;
++    }
++
++    reg_had128_f4(v, lane);
++    float4 sc = load_h4_f4(svh_list[slice_j] + col + (lane << 2));
++    v.x *= sc.x; v.y *= sc.y; v.z *= sc.z; v.w *= sc.w;
++
++    int stride_n = n_stride_list[slice_j];
++    if constexpr (c_fp32)
++        *(float4*) (((float*) c_list[slice_j]) + m * stride_n + col + (lane << 2)) = v;
++    else
++        store_f4_h4(((half*) c_list[slice_j]) + m * stride_n + col + (lane << 2), v);
++}
++
++} // namespace
++
++bool exl3_mgemm_reg_m16_try_launch
++(
++    const half* A_ptr,
++    const uint16_t** B_ptr_ptr,
++    void* C_ptr,
++    const half** suh_ptr_ptr,
++    half* A_had_ptr,
++    const half** svh_ptr_ptr,
++    int size_m,
++    int size_k,
++    int size_n,
++    int bszm_in,
++    int bszm_out,
++    int K,
++    bool half_k,
++    int cb,
++    bool c_fp32,
++    const int* size_n_list_ptr,
++    const uintptr_t* c_list_ptr,
++    const int* n_stride_list_ptr,
++    const int* had_src_list_ptr,
++    int num_had_src,
++    int n_div,
++    int device,
++    int cc,
++    int num_sms,
++    cudaStream_t stream,
++    Graph* graph
++)
++{
++    if (!exl3_gemm_reg_m16_enabled()) return false;
++    if (cc != CC_AMPERE) return false;
++    if (cb != 2 || half_k || (K != 3 && K != 4)) return false;
++    if (bszm_in != 1 || size_m < 3 || size_m > 16) return false;
++    if (!A_had_ptr || !B_ptr_ptr || !suh_ptr_ptr || !svh_ptr_ptr) return false;
++    if ((size_k & 127) != 0 || (size_n & 127) != 0) return false;
++
++    const bool sliced = (had_src_list_ptr != nullptr);
++    if (sliced)
++    {
++        if (!c_list_ptr || !n_stride_list_ptr || !size_n_list_ptr) return false;
++        if (n_div != 0) return false; // uniform slice width == size_n
++        if (num_had_src < 1 || num_had_src > 8 || bszm_out < 2 || bszm_out > 64) return false;
++
++        const int nb = size_n / 128;
++        const int total_nb = nb * bszm_out;
++        const int total_k_tiles = size_k >> 4;
++        int max_ks_ws = (int) (REG_M16_WS_FLOATS / ((size_t) bszm_out * size_m * size_n));
++        int ksplit = pick_ksplit(total_nb, total_k_tiles, (66 * num_sms) / 10, max_ks_ws, 16);
++        if (ksplit < 1) return false;
++
++        float* partials = get_reg_m16_ws(device, (size_t) bszm_out * ksplit * size_m * size_n);
++        if (!partials) return false;
++
++        // 1. Read A once, compute input Hadamard for all num_had_src sources
++        int in_warps = size_m * (size_k >> 7);
++        reg_m16_mgemm_had_in_sliced_kernel<<<(in_warps + 7) / 8, 256, 0, stream>>>(
++            A_ptr, A_had_ptr, suh_ptr_ptr, size_m, size_k, num_had_src
++        );
++        if (graph)
++        {
++            void* fn = (void*) reg_m16_mgemm_had_in_sliced_kernel;
++            graph->record_param(fn, GP_mgemm_A, 0);
++            graph->record_param(fn, GP_end, 0);
++        }
++
++        // 2. Sliced W2T4 register-staged GEMM across all slices (Q+G+K+V in 1 launch!)
++        dim3 grid(nb, ksplit, bszm_out);
++        if (K == 4)
++            reg_m16_mgemm_sliced_kernel<4, 2, 4, 4><<<grid, 64, 0, stream>>>(
++                A_had_ptr, B_ptr_ptr, n_stride_list_ptr, had_src_list_ptr, partials, size_m, size_k, size_n, ksplit
++            );
++        else
++            reg_m16_mgemm_sliced_kernel<3, 2, 4, 4><<<grid, 64, 0, stream>>>(
++                A_had_ptr, B_ptr_ptr, n_stride_list_ptr, had_src_list_ptr, partials, size_m, size_k, size_n, ksplit
++            );
++
++        // 3. Reduce partials + output Hadamard 128 + svh -> per-slice c_list outputs
++        int out_warps = bszm_out * size_m * (size_n >> 7);
++        if (c_fp32)
++            reg_m16_mgemm_sliced_reduce_had_out_kernel<true><<<(out_warps + 7) / 8, 256, 0, stream>>>(
++                partials, c_list_ptr, n_stride_list_ptr, svh_ptr_ptr, size_m, size_n, bszm_out, ksplit
++            );
++        else
++            reg_m16_mgemm_sliced_reduce_had_out_kernel<false><<<(out_warps + 7) / 8, 256, 0, stream>>>(
++                partials, c_list_ptr, n_stride_list_ptr, svh_ptr_ptr, size_m, size_n, bszm_out, ksplit
++            );
++        return true;
++    }
++
++    if (size_n_list_ptr || c_list_ptr || n_stride_list_ptr) return false;
++    if (bszm_out < 2 || bszm_out > 4) return false;
++
++    const int total_n = size_n * bszm_out;
++    const bool use_w4t4 = (total_n >= 20480 && (size_n & 255) == 0);
++    const int tilesize_n = use_w4t4 ? 256 : 128;
++    const int warps = use_w4t4 ? 4 : 2;
++    const int nb = size_n / tilesize_n;
++    const int total_nb = nb * bszm_out;
++    const int total_k_tiles = size_k >> 4;
++
++    const int target_blocks = use_w4t4 ? ((38 * num_sms) / 10) : (5 * num_sms);
++    int max_ks_ws = (int) (REG_M16_WS_FLOATS / ((size_t) bszm_out * size_m * size_n));
++    int ksplit = pick_ksplit(total_nb, total_k_tiles, target_blocks, max_ks_ws, 16);
++    if (ksplit < 1) return false;
++
++    float* partials = get_reg_m16_ws(device, (size_t) bszm_out * ksplit * size_m * size_n);
++    if (!partials) return false;
++
++    // 1. Input Hadamard for all bszm_out matrices in one launch
++    int in_warps = size_m * (size_k >> 7);
++    reg_m16_mgemm_had_in_kernel<<<dim3((in_warps + 7) / 8, bszm_out), 256, 0, stream>>>(
++        A_ptr, A_had_ptr, suh_ptr_ptr, size_m, size_k
++    );
++    if (graph)
++    {
++        void* fn = (void*) reg_m16_mgemm_had_in_kernel;
++        graph->record_param(fn, GP_mgemm_A, 0);
++        graph->record_param(fn, GP_end, 0);
++    }
++
++    // 2. Register-staged warp-shuffle multi-matrix GEMM
++    dim3 grid(nb, ksplit, bszm_out);
++    int threads = warps * 32;
++    if (K == 4)
++    {
++        if (use_w4t4)
++            reg_m16_mgemm_kernel<4, 4, 4, 2><<<grid, threads, 0, stream>>>(A_had_ptr, B_ptr_ptr, partials, size_m, size_k, size_n, ksplit);
++        else
++            reg_m16_mgemm_kernel<4, 2, 4, 4><<<grid, threads, 0, stream>>>(A_had_ptr, B_ptr_ptr, partials, size_m, size_k, size_n, ksplit);
++    }
++    else
++    {
++        if (use_w4t4)
++            reg_m16_mgemm_kernel<3, 4, 4, 2><<<grid, threads, 0, stream>>>(A_had_ptr, B_ptr_ptr, partials, size_m, size_k, size_n, ksplit);
++        else
++            reg_m16_mgemm_kernel<3, 2, 4, 4><<<grid, threads, 0, stream>>>(A_had_ptr, B_ptr_ptr, partials, size_m, size_k, size_n, ksplit);
++    }
++
++    // 3. Reduce partials + output Hadamard 128 + svh for all bszm_out matrices
++    int out_warps = size_m * (size_n >> 7);
++    void* red_fn = nullptr;
++    if (c_fp32)
++    {
++        reg_m16_mgemm_reduce_had_out_kernel<true><<<dim3((out_warps + 7) / 8, bszm_out), 256, 0, stream>>>(
++            partials, C_ptr, svh_ptr_ptr, size_m, size_n, ksplit
++        );
++        red_fn = (void*) reg_m16_mgemm_reduce_had_out_kernel<true>;
++    }
++    else
++    {
++        reg_m16_mgemm_reduce_had_out_kernel<false><<<dim3((out_warps + 7) / 8, bszm_out), 256, 0, stream>>>(
++            partials, C_ptr, svh_ptr_ptr, size_m, size_n, ksplit
++        );
++        red_fn = (void*) reg_m16_mgemm_reduce_had_out_kernel<false>;
++    }
++    if (graph)
++    {
++        graph->record_param(red_fn, GP_mgemm_C, 1);
++        graph->record_param(red_fn, GP_end, 0);
++    }
++
++    return true;
++}
++
++#endif
+diff --git c/exllamav3/exllamav3_ext/quant/exl3_gemm_reg_m16.cuh w/exllamav3/exllamav3_ext/quant/exl3_gemm_reg_m16.cuh
+new file mode 100644
+index 0000000..0222aa8
+--- /dev/null
++++ w/exllamav3/exllamav3_ext/quant/exl3_gemm_reg_m16.cuh
+@@ -0,0 +1,91 @@
++#pragma once
++
++#if !defined(USE_ROCM)
++
++#include <cuda_fp16.h>
++#include <cuda_runtime.h>
++#include <stdint.h>
++#include "../graph.cuh"
++
++bool exl3_gemm_reg_m16_enabled();
++
++bool exl3_gemm_reg_m16_try_launch
++(
++    const half* A_ptr,
++    const uint16_t* B_ptr,
++    void* C_ptr,
++    const half* suh_ptr,
++    half* A_had_ptr,
++    const half* svh_ptr,
++    int size_m,
++    int size_k,
++    int size_n,
++    int K,
++    bool half_k,
++    int cb,
++    bool c_fp32,
++    int device,
++    int cc,
++    int num_sms,
++    cudaStream_t stream,
++    Graph* graph
++);
++
++bool exl3_mgemm_reg_m16_try_launch
++(
++    const half* A_ptr,
++    const uint16_t** B_ptr_ptr,
++    void* C_ptr,
++    const half** suh_ptr_ptr,
++    half* A_had_ptr,
++    const half** svh_ptr_ptr,
++    int size_m,
++    int size_k,
++    int size_n,
++    int bszm_in,
++    int bszm_out,
++    int K,
++    bool half_k,
++    int cb,
++    bool c_fp32,
++    const int* size_n_list_ptr,
++    const uintptr_t* c_list_ptr,
++    const int* n_stride_list_ptr,
++    const int* had_src_list_ptr,
++    int num_had_src,
++    int n_div,
++    int device,
++    int cc,
++    int num_sms,
++    cudaStream_t stream,
++    Graph* graph
++);
++
++bool exl3_mlp_reg_m16_try_launch
++(
++    const half* x_ptr,
++    const uint16_t* B_gate,
++    const half* suh_gate,
++    const half* svh_gate,
++    const uint16_t* B_up,
++    const half* suh_up,
++    const half* svh_up,
++    const uint16_t* B_down,
++    const half* suh_down,
++    const half* svh_down,
++    half* guh_ptr,
++    half* down_xh_ptr,
++    void* d_ptr,
++    int size_m,
++    int hidden_size,
++    int interm_size,
++    int K_gate,
++    int K_up,
++    int K_down,
++    bool c_fp32,
++    int device,
++    cudaStream_t stream,
++    Graph* graph
++);
++
++#endif
+diff --git c/exllamav3/generator/generator.py w/exllamav3/generator/generator.py
+index 8d47f39..37bd799 100644
+--- c/exllamav3/generator/generator.py
++++ w/exllamav3/generator/generator.py
+@@ -477,6 +477,9 @@ class Generator:
+         # leaving the calibrator inert
+         self.draft_calibrator = None
+         self._draft_conf_round = None
++        self._dflash2_tree_round = None
++        self._tree_compact_global_cache = None
++        self._tree_compact_swa_cache = {}
+         if self.dynamic_draft and self.draft_model is not None:
+             if draft_confidence is None:
+                 is_block = self.dflash_draft or self.draft_model.caps.get("block_draft", False)
+@@ -1451,10 +1454,12 @@ class Generator:
+     def iterate_draftmodel_dflash_gen(self, results: list, window: int):
+ 
+         self._draft_conf_round = None
++        self._dflash2_tree_round = None
+ 
+         # Get shape of active batch
+         batch_size = 0
+         max_seq_len = 0
++        ready_jobs = []
+         for job in self.active_jobs:
+             if not job.is_prefill_done(): continue
+             max_seq_len = max(
+@@ -1463,6 +1468,7 @@ class Generator:
+                 job.get_max_seq_len() + self.draft_model.config.block_size + 1
+             )
+             batch_size += 1
++            ready_jobs.append(job)
+         if batch_size == 0:
+             return None
+ 
+@@ -1512,11 +1518,49 @@ class Generator:
+         if self.draft_calibrator is not None:
+             params["export_draft_conf"] = True
+         params["sparse_head"] = self._sparse_flag
++
++        # Lossless 16-node DFlash-2 speculative tree (single-sequence, block_size=16, BC_Attention)
++        tree_env = os.environ.get("EXL3_DFLASH2_TREE", "0")
++        req_tree_n = 16 if tree_env not in ("0", "", "false", "False") else 0
++        if (
++            req_tree_n == 16
++            and batch_size == 1
++            and window == 15
++            and self.draft_model.config.block_size == 16
++            and not self.model.loaded_tp
++            and self.draft_calibrator is None
++            and not self.prev_ids
++            and hasattr(self.draft_model, "selector")
++            and len(ready_jobs) == 1
++            and len(ready_jobs[0].sequences) == 1
++            and len(ready_jobs[0].sequences[0].sequence_ids) - ready_jobs[0].sequences[0].kv_position == 1
++            and (
++                not self.target_recurrent
++                or (ready_jobs[0].recurrent_state is not None
++                    and type(ready_jobs[0].recurrent_state.target).__name__ == "SWAState")
++            )
++        ):
++            from ..modules.attention_fn.bc_attn import bc_attn_enable as _bc_attn_enable
++            if _bc_attn_enable:
++                params["dflash2_tree_size"] = 16
++                env_temp = os.environ.get("EXL3_DFLASH2_TREE_TEMP")
++                if env_temp is not None:
++                    params["dflash2_tree_temp"] = float(env_temp)
++                params["dflash2_tree_spine"] = os.environ.get("EXL3_DFLASH2_TREE_SPINE", "0") != "0"
++
+         out_state = self.draft_model.forward(
+             input_ids = batch_ids,
+             params = params,
+         )
+         new_ids = self.draft_model.sample_from_state(out_state, params)
++        if "dflash2_tree_meta" in params:
++            tree_n = int(params["dflash2_tree_n"])
++            self._dflash2_tree_round = {
++                "n": tree_n,
++                "parent": params["dflash2_tree_parent"],
++                "depth": params["dflash2_tree_depth"],
++                "meta": params["dflash2_tree_meta"],
++            }
+ 
+         # Draft models with a confidence head cap the usable draft length per round;
+         # 0 means no draft position cleared the threshold, so skip drafting entirely
+@@ -1787,7 +1831,92 @@ class Generator:
+             set_moe_cpu_hot(config, text = False, draft = True)
+ 
+ 
++    def _compact_tree_kv(
++        self,
++        batch_states,
++        block_index: torch.Tensor,
++        kv_pos_before: int,
++        accepted_nodes: list[int],
++    ):
++        """Compact accepted non-contiguous tree KV rows into contiguous positions [0..len-1].
++        Since accepted_nodes is in topological order (accepted_nodes[k] >= k), executing moves
++        in ascending destination order inside compact_kv_rows is 100% race-free in place."""
++        moves = [(src, dst) for dst, src in enumerate(accepted_nodes) if src != dst]
++        if not moves:
++            return
++
++        # 1. Global paged KV cache layers
++        if self._tree_compact_global_cache is None:
++            by_dev: dict[torch.device, tuple[list[int], list[int]]] = {}
++            for layer in self.cache.layers.values():
++                if not hasattr(layer, "get_tensors"):
++                    continue
++                for t in layer.get_tensors():
++                    if t is None or not t.is_cuda or t.dim() < 2 or t.shape[1] != PAGE_SIZE:
++                        continue
++                    assert t.is_contiguous(), "Tree KV compaction requires contiguous cache tensors"
++                    ptrs, rbs = by_dev.setdefault(t.device, ([], []))
++                    ptrs.append(t.data_ptr())
++                    rbs.append(t.stride(1) * t.element_size())
++            self._tree_compact_global_cache = {
++                dev: (
++                    torch.tensor(ptrs, dtype = torch.int64, device = dev),
++                    torch.tensor(rbs, dtype = torch.int32, device = dev),
++                )
++                for dev, (ptrs, rbs) in by_dev.items()
++            }
++
++        if self._tree_compact_global_cache:
++            phys_src = []
++            phys_dst = []
++            for s, d in moves:
++                ls = kv_pos_before + s
++                ld = kv_pos_before + d
++                phys_src.append(int(block_index[0, ls // PAGE_SIZE].item()) * PAGE_SIZE + (ls % PAGE_SIZE))
++                phys_dst.append(int(block_index[0, ld // PAGE_SIZE].item()) * PAGE_SIZE + (ld % PAGE_SIZE))
++            for dev, (ptrs_t, rbs_t) in self._tree_compact_global_cache.items():
++                src_t = torch.tensor(phys_src, dtype = torch.int64, device = dev)
++                dst_t = torch.tensor(phys_dst, dtype = torch.int64, device = dev)
++                ext.compact_kv_rows(ptrs_t, rbs_t, src_t, dst_t)
++
++        # 2. Sliding-window (SWA) ring cache layers
++        if batch_states is not None:
++            rs = batch_states[0]
++            key = (id(rs.cache), rs.slot)
++            swa_by_dev = self._tree_compact_swa_cache.get(key)
++            if swa_by_dev is None:
++                by_dev_swa: dict[torch.device, tuple[list[int], list[int]]] = {}
++                for rsl in rs.cache.get_all_recurrent_layers().values():
++                    ks, vs = rsl.get_state_tensors()
++                    for t in (ks[rs.slot], vs[rs.slot]):
++                        if t is None or not t.is_cuda:
++                            continue
++                        assert t.is_contiguous(), "Tree SWA compaction requires contiguous ring tensors"
++                        ptrs, rbs = by_dev_swa.setdefault(t.device, ([], []))
++                        ptrs.append(t.data_ptr())
++                        rbs.append(t.stride(0) * t.element_size())
++                swa_by_dev = {
++                    dev: (
++                        torch.tensor(ptrs, dtype = torch.int64, device = dev),
++                        torch.tensor(rbs, dtype = torch.int32, device = dev),
++                    )
++                    for dev, (ptrs, rbs) in by_dev_swa.items()
++                }
++                self._tree_compact_swa_cache[key] = swa_by_dev
++
++            if swa_by_dev:
++                ring_base = kv_pos_before - rs.window_beg
++                ring_src = [ring_base + s for s, _ in moves]
++                ring_dst = [ring_base + d for _, d in moves]
++                for dev, (ptrs_t, rbs_t) in swa_by_dev.items():
++                    src_t = torch.tensor(ring_src, dtype = torch.int64, device = dev)
++                    dst_t = torch.tensor(ring_dst, dtype = torch.int64, device = dev)
++                    ext.compact_kv_rows(ptrs_t, rbs_t, src_t, dst_t)
++
++
+     def iterate_gen(self, results: list, draft_tokens: torch.Tensor | None = None):
++        tree_round = self._dflash2_tree_round
++        self._dflash2_tree_round = None
+ 
+         # Get shape of active batch
+         # Only jobs that have finished prefill can participate in token generation. The maximum sequence length
+@@ -1910,10 +2039,42 @@ class Generator:
+             params["prev_ids"] = prev_ids([seq for job in batch_jobs for seq in job.sequences], seq_kvp, self.prev_ids)
+         if self.draft_model:
+             params.update(self.draft_model.draft_verifier_params)
+-        batch_logits = self.model.forward(
+-            input_ids = batch_ids,
+-            params = params,
++
++        tree_n = int(tree_round["n"]) if tree_round is not None else 0
++        tree_active = (
++            tree_round is not None
++            and tree_n == 16
++            and draft_tokens is not None
++            and batch_size == 1
++            and len(batch_jobs) == 1
++            and len(batch_jobs[0].sequences) == 1
++            and batch_ids.shape == (1, tree_n)
++            and bool(self.stage_devices)
+         )
++        if tree_active:
++            from ..modules.attention_fn.triton_paged import get_tree_meta, reset_tree_meta
++            kv_pos_before = seq_kvp[0]
++            base_pos = int(positions[0].item()) if positions is not None else kv_pos_before
++            tree_devs = list(self.stage_devices)
++            t_meta_src = tree_round["meta"]
++            t_depth_src = tree_round["depth"]
++            for td in tree_devs:
++                get_tree_meta(td, tree_n).copy_(t_meta_src.to(td, non_blocking = True), non_blocking = True)
++            params["positions"] = None
++            params["position_ids"] = (t_depth_src.to(tree_devs[0], non_blocking = True) + base_pos).view(1, tree_n)
++            try:
++                batch_logits = self.model.forward(
++                    input_ids = batch_ids,
++                    params = params,
++                )
++            finally:
++                for td in tree_devs:
++                    reset_tree_meta(td, tree_n)
++        else:
++            batch_logits = self.model.forward(
++                input_ids = batch_ids,
++                params = params,
++            )
+ 
+         # Keep only the fields needed below for draft-cache updates and drop the params dict so it cannot extend
+         # references to recurrent state objects past this iteration.
+@@ -2087,94 +2248,183 @@ class Generator:
+                 st = staged_jobs.get(id(job))
+                 if st is not None:
+                     staged, rng_state = st
+-                for i in range(W):
+-                    positions_used = i + 1
+-                    token_logits = job_logits[:, i:i + 1, :]
+-                    if staged is not None:
+-                        (next_token, next_k_tokens, next_k_probs, next_prob), _ = staged[i]
+-                    else:
+-                        next_token, next_k_tokens, next_k_probs, next_prob = job.receive_logits(
++                if tree_active:
++                    parents_l = tree_round["parent"].tolist()
++                    tree_ids_l = batch_ids[0].tolist()
++                    children = [[] for _ in range(tree_n)]
++                    for n_idx in range(1, tree_n):
++                        p_idx = parents_l[n_idx]
++                        if 0 <= p_idx < tree_n:
++                            children[p_idx].append((tree_ids_l[n_idx], n_idx))
++                    seq0 = job.sequences[0]
++                    cur_node = 0
++                    accepted_nodes = [0]
++                    positions_used = 0
++                    for step in range(W):
++                        positions_used = step + 1
++                        token_logits = job_logits[:, cur_node:cur_node + 1, :]
++                        if staged is not None:
++                            (next_token, next_k_tokens, next_k_probs, next_prob), _ = staged[cur_node]
++                        else:
++                            next_token, next_k_tokens, next_k_probs, next_prob = job.receive_logits(
++                                token_logits,
++                            )
++                        eos, sampled_token, rq = job.receive_sample(
+                             token_logits,
++                            next_token,
++                            next_k_tokens,
++                            next_k_probs,
++                            next_prob,
++                            results,
+                         )
+-                    eos, sampled_token, rq = job.receive_sample(
+-                        token_logits,
+-                        next_token,
+-                        next_k_tokens,
+-                        next_k_probs,
+-                        next_prob,
+-                        results,
+-                    )
+-
+-                    # Requeue. Requeueing is only supported for single-sequence jobs because the replacement job
+-                    # uses the full sequence generated so far as its next prompt. Unconsumed draft positions must
+-                    # be rejected here so the recurrent state and page positions match the accepted sequence
+-                    # before the requeue stash.
+-                    if len(job.sequences) == 1 and rq:
+-                        if draft_tokens is not None:
+-                            rejected = reject_remainder(job, j, i, batch_states)
+-                        requeuing_jobs.append(job)
+-                        break
+-
+-                    # EOS. Stop sampling this job immediately once a stop condition, filter condition or max
+-                    # token limit produces an EOS event. Draft positions from the EOS position onward were fed
+-                    # to verification but never resolved; count them as rejected so accepted + rejected equals
+-                    # the number of drafted positions (no cache/state rollback needed, the pages are released).
+-                    # The EOS stream event was already built inside receive_sample, so patch its counter too
+-                    if eos:
+-                        num_unresolved = batch_logits.shape[1] - 1 - i if draft_tokens is not None else 0
+-                        if num_unresolved:
+-                            job.rejected_draft_tokens += num_unresolved
+-                            for r_ in reversed(results):
+-                                if r_.get("eos") and r_["job"] is job:
+-                                    if "rejected_draft_tokens" in r_:
+-                                        r_["rejected_draft_tokens"] = job.rejected_draft_tokens
+-                                    break
+-                        completed_jobs.append(job)
+-                        break
+-
+-                    # A banned-string match inside receive_sample just rewound the job, resetting cache pages and
+-                    # rolling back or replacing any recurrent state. The remaining logit positions extend a
+-                    # sequence that no longer exists, so abandon them; everything is already consistent, and the
+-                    # usual rejection rollback and state normalization must not run on top of the rewind.
+-                    if job.checkpoint_rewound:
+-                        job.checkpoint_rewound = False
+-                        rewound_jobs.add(id(job))
+-                        if draft_tokens is not None:
+-                            job.rejected_draft_tokens += batch_logits.shape[1] - 1 - i
++                        if len(job.sequences) == 1 and rq:
++                            rejected = reject_remainder(job, j, step, batch_states)
++                            requeuing_jobs.append(job)
++                            break
++                        if eos:
++                            num_unresolved = W - 1 - step
++                            if num_unresolved:
++                                job.rejected_draft_tokens += num_unresolved
++                                for r_ in reversed(results):
++                                    if r_.get("eos") and r_["job"] is job:
++                                        if "rejected_draft_tokens" in r_:
++                                            r_["rejected_draft_tokens"] = job.rejected_draft_tokens
++                                        break
++                            completed_jobs.append(job)
++                            break
++                        if job.checkpoint_rewound:
++                            job.checkpoint_rewound = False
++                            rewound_jobs.add(id(job))
++                            job.rejected_draft_tokens += W - 1 - step
+                             rejected = -1
+-                        break
+-
+-                    # Continue sampling from logit batch as long as result matches draft, unless hitting
+-                    # checkpoint mark. For speculative decoding, consume additional logits only while the
+-                    # sampled target token matches the draft token. A recurrent checkpoint boundary also stops
+-                    # draft acceptance so state can be stashed at an exact page boundary.
+-                    if draft_tokens is not None and i < batch_logits.shape[1] - 1:
+-                        cp_boundary = batch_states is not None and job.is_stash_boundary()
+-                        if draft_tokens[j, i].item() != sampled_token.item() or cp_boundary:
+-                            rejected = reject_remainder(job, j, i, batch_states)
+                             break
+ 
+-                        # Accept draft token
++                        cp_boundary = batch_states is not None and job.is_stash_boundary()
++                        matched_child = -1
++                        if not cp_boundary and step < W - 1:
++                            s_tid = sampled_token.item()
++                            for child_tid, child_node in children[cur_node]:
++                                if child_tid == s_tid:
++                                    matched_child = child_node
++                                    break
++                        if matched_child < 0:
++                            rejected = reject_remainder(job, j, step, batch_states)
++                            break
+                         else:
+                             job.accepted_draft_tokens += 1
+                             accepted_length += 1
++                            accepted_nodes.append(matched_child)
++                            # Keep page.sequence exact before next receive_sample can hash a completed page
++                            log_pos = kv_pos_before + step + 1
++                            seq0.allocated_pages[log_pos // PAGE_SIZE].sequence[0, log_pos % PAGE_SIZE] = s_tid
++                            cur_node = matched_child
+ 
+-                            # Advance filters
+                             for f in job.filters:
+                                 if not f.is_active: continue
+-                                # Both lists take one entry per active filter (prepare_logit_mask indexes them
+-                                # in step)
+                                 if f.use_background_worker():
+                                     job.filter_futures.append(self.filter_pool.submit(f.get_next_logit_mask))
+                                     job.logit_masks.append(None)
+                                 else:
+                                     job.logit_masks.append(f.get_next_logit_mask())
+                                     job.filter_futures.append(None)
+-
+-                            # Update masks and past IDs
+                             job.prepare_logit_mask()
+                             job.prepare_sampling_past_ids()
+ 
++                    # Compact KV cache rows and target export states if accepted path branched off linear order
++                    if id(job) not in rewound_jobs and accepted_nodes != list(range(accepted_length)):
++                        self._compact_tree_kv(batch_states, block_index, kv_pos_before, accepted_nodes)
++                        if p_export_states is not None:
++                            idx_t = torch.tensor(accepted_nodes, dtype = torch.long, device = p_export_states[0].device)
++                            p_export_states = [s.index_select(1, idx_t) for s in p_export_states]
++                else:
++                    for i in range(W):
++                        positions_used = i + 1
++                        token_logits = job_logits[:, i:i + 1, :]
++                        if staged is not None:
++                            (next_token, next_k_tokens, next_k_probs, next_prob), _ = staged[i]
++                        else:
++                            next_token, next_k_tokens, next_k_probs, next_prob = job.receive_logits(
++                                token_logits,
++                            )
++                        eos, sampled_token, rq = job.receive_sample(
++                            token_logits,
++                            next_token,
++                            next_k_tokens,
++                            next_k_probs,
++                            next_prob,
++                            results,
++                        )
++
++                        # Requeue. Requeueing is only supported for single-sequence jobs because the replacement job
++                        # uses the full sequence generated so far as its next prompt. Unconsumed draft positions must
++                        # be rejected here so the recurrent state and page positions match the accepted sequence
++                        # before the requeue stash.
++                        if len(job.sequences) == 1 and rq:
++                            if draft_tokens is not None:
++                                rejected = reject_remainder(job, j, i, batch_states)
++                            requeuing_jobs.append(job)
++                            break
++
++                        # EOS. Stop sampling this job immediately once a stop condition, filter condition or max
++                        # token limit produces an EOS event. Draft positions from the EOS position onward were fed
++                        # to verification but never resolved; count them as rejected so accepted + rejected equals
++                        # the number of drafted positions (no cache/state rollback needed, the pages are released).
++                        # The EOS stream event was already built inside receive_sample, so patch its counter too
++                        if eos:
++                            num_unresolved = batch_logits.shape[1] - 1 - i if draft_tokens is not None else 0
++                            if num_unresolved:
++                                job.rejected_draft_tokens += num_unresolved
++                                for r_ in reversed(results):
++                                    if r_.get("eos") and r_["job"] is job:
++                                        if "rejected_draft_tokens" in r_:
++                                            r_["rejected_draft_tokens"] = job.rejected_draft_tokens
++                                        break
++                            completed_jobs.append(job)
++                            break
++
++                        # A banned-string match inside receive_sample just rewound the job, resetting cache pages and
++                        # rolling back or replacing any recurrent state. The remaining logit positions extend a
++                        # sequence that no longer exists, so abandon them; everything is already consistent, and the
++                        # usual rejection rollback and state normalization must not run on top of the rewind.
++                        if job.checkpoint_rewound:
++                            job.checkpoint_rewound = False
++                            rewound_jobs.add(id(job))
++                            if draft_tokens is not None:
++                                job.rejected_draft_tokens += batch_logits.shape[1] - 1 - i
++                                rejected = -1
++                            break
++
++                        # Continue sampling from logit batch as long as result matches draft, unless hitting
++                        # checkpoint mark. For speculative decoding, consume additional logits only while the
++                        # sampled target token matches the draft token. A recurrent checkpoint boundary also stops
++                        # draft acceptance so state can be stashed at an exact page boundary.
++                        if draft_tokens is not None and i < batch_logits.shape[1] - 1:
++                            cp_boundary = batch_states is not None and job.is_stash_boundary()
++                            if draft_tokens[j, i].item() != sampled_token.item() or cp_boundary:
++                                rejected = reject_remainder(job, j, i, batch_states)
++                                break
++
++                            # Accept draft token
++                            else:
++                                job.accepted_draft_tokens += 1
++                                accepted_length += 1
++
++                                # Advance filters
++                                for f in job.filters:
++                                    if not f.is_active: continue
++                                    # Both lists take one entry per active filter (prepare_logit_mask indexes them
++                                    # in step)
++                                    if f.use_background_worker():
++                                        job.filter_futures.append(self.filter_pool.submit(f.get_next_logit_mask))
++                                        job.logit_masks.append(None)
++                                    else:
++                                        job.logit_masks.append(f.get_next_logit_mask())
++                                        job.filter_futures.append(None)
++
++                                # Update masks and past IDs
++                                job.prepare_logit_mask()
++                                job.prepare_sampling_past_ids()
++
+                 if staged is not None and positions_used < W:
+                     # The serial loop would have drawn one sampler seed per position it reached; pass 1 drew
+                     # W. Rewind the job's RNG and replay only the draws that were used, so a seeded stream
+diff --git c/exllamav3/modules/arch_specific/dflash2.py w/exllamav3/modules/arch_specific/dflash2.py
+index cd6f6e5..cb0fc78 100644
+--- c/exllamav3/modules/arch_specific/dflash2.py
++++ w/exllamav3/modules/arch_specific/dflash2.py
+@@ -413,6 +413,74 @@ class DFlash2Selector(Module):
+         return self._walk(hidden, gate, unary, cands, anchor_ids.long(), return_confidence, cuda)
+ 
+ 
++    def tree16_block(
++        self,
++        hidden: torch.Tensor,
++        logits: torch.Tensor,
++        anchor_ids: torch.Tensor,
++        temp_scale: float = 0.35,
++        vocab_size: int | None = None,
++        scale: float = 1.0,
++        softcap: float = 0.0,
++        tree_size: int = 16,
++        force_spine: bool = False,
++    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
++        """Build a 16-node speculative tree from draft block logits + pairwise selector."""
++        vocab_size = vocab_size or logits.shape[-1]
++        gate = self.hidden_proj.forward(hidden.half().contiguous(), params = {})
++        anchor_ids = anchor_ids.long()
++        bsz, rows = logits.shape[:2]
++        cuda = ext.HAS_DFLASH2 and hidden.is_cuda and self.pred_codebook.dtype in (torch.half, torch.bfloat16)
++        if cuda and self.top_k in (8, 16, 32) and logits.stride(-1) == 1:
++            unary = torch.empty((bsz, rows, self.top_k), dtype = torch.float, device = hidden.device)
++            cands = torch.empty((bsz, rows, self.top_k), dtype = torch.long, device = hidden.device)
++            ext.dflash2_topk(logits, vocab_size, scale, softcap, unary, cands)
++        else:
++            logits = logits[..., :vocab_size].float() * scale
++            if softcap > 0.0:
++                logits = torch.tanh(logits / softcap) * softcap
++            unary, cands = torch.topk(logits, self.top_k, dim = -1, sorted = False)
++        return self._tree(hidden, gate, unary, cands, anchor_ids, temp_scale, tree_size, force_spine)
++
++
++    def tree16_candidates(
++        self,
++        hidden: torch.Tensor,
++        unary: torch.Tensor,
++        cands: torch.Tensor,
++        anchor_ids: torch.Tensor,
++        temp_scale: float = 0.35,
++        tree_size: int = 16,
++        force_spine: bool = False,
++    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
++        gate = self.hidden_proj.forward(hidden.half().contiguous(), params = {})
++        return self._tree(hidden, gate, unary, cands, anchor_ids.long(), temp_scale, tree_size, force_spine)
++
++
++    def _tree(self, hidden, gate, unary, cands, anchor_ids, temp_scale: float, tree_size: int = 16, force_spine: bool = False):
++        dev = hidden.device
++        out_ids = torch.empty((tree_size,), dtype = torch.long, device = dev)
++        out_parent = torch.empty((tree_size,), dtype = torch.int32, device = dev)
++        out_depth = torch.empty((tree_size,), dtype = torch.int32, device = dev)
++        out_meta = torch.empty((2 * tree_size,), dtype = torch.int32, device = dev)
++        ext.dflash2_selector_tree(
++            unary.float().contiguous(),
++            cands.long().contiguous(),
++            gate.contiguous(),
++            self.pred_codebook,
++            self.succ_codebook,
++            anchor_ids.to(dev, non_blocking = anchor_ids.is_pinned()).contiguous(),
++            float(temp_scale),
++            int(tree_size),
++            bool(force_spine),
++            out_ids,
++            out_parent,
++            out_depth,
++            out_meta,
++        )
++        return out_ids.unsqueeze(0), out_parent, out_depth, out_meta
++
++
+     def _walk(self, hidden, gate, unary, cands, anchor_ids, return_confidence, cuda):
+         bsz, rows = unary.shape[:2]
+         if cuda:
+diff --git c/exllamav3/modules/attention_fn/bc_attn.py w/exllamav3/modules/attention_fn/bc_attn.py
+index a655872..2ba1c3f 100644
+--- c/exllamav3/modules/attention_fn/bc_attn.py
++++ w/exllamav3/modules/attention_fn/bc_attn.py
+@@ -467,11 +467,13 @@ class BCAttn:
+             combine_subtiles,
+             decode_row_layout,
+             _paged_attn_decode_split_kernel,
++            _paged_attn_decode_split_kernel_tree,
+             _paged_attn_decode_combine_kernel,
+             _paged_attn_decode_split_kernel_pq,
+             _paged_attn_decode_combine_kernel_pq,
+             _paged_kv_update_kernel,
+             _normalize_window,
++            get_tree_meta,
+         )
+ 
+         dev = self.device
+@@ -506,6 +508,17 @@ class BCAttn:
+             BLOCK_ROWS = block_rows, BLOCK_N = block_n,
+         )
+         split_kernel, combine_kernel = _paged_attn_decode_split_kernel, _paged_attn_decode_combine_kernel
++        use_tree = (
++            os.environ.get("EXL3_DFLASH2_TREE", "0") != "0"
++            and q_len == 16
++            and causal
++            and not self.per_query
++            and not self.qsa
++            and self.hot is None
++        )
++        if use_tree:
++            split_kernel = _paged_attn_decode_split_kernel_tree
++            sig["sinks"] = "*i32"
+         if self.per_query:
+             # Per-query forms: factored relative states + flipped fp16 bank, sinks per (row, head) in the combine
+             rb = self.module.rel_bias
+@@ -621,6 +634,8 @@ class BCAttn:
+             block_n, splits_cap, programs,
+             xp, yp,
+         )
++        if use_tree:
++            self.bc.set_slot_tree_meta(bsz, q_len, regime, get_tree_meta(dev, q_len))
+ 
+         if self.qsa:
+             self._configure_qsa(bsz, q_len, regime)
+diff --git c/exllamav3/modules/attention_fn/triton_paged.py w/exllamav3/modules/attention_fn/triton_paged.py
+index 2fe34e6..9d3d08f 100644
+--- c/exllamav3/modules/attention_fn/triton_paged.py
++++ w/exllamav3/modules/attention_fn/triton_paged.py
+@@ -1159,6 +1159,7 @@ def _decode_split_body(
+     D_REL: tl.constexpr,       # > 0: factored rel_bias (rel = clipped states, rel_bank = reversed fp16 bank)
+     D_REL_PAD: tl.constexpr,   # max(16, next_pow2(D_REL))
+     T_W: tl.constexpr,         # next_pow2(BLOCK_N + q_len - 1) for q_len > 1 gather
++    TREE_MASK: tl.constexpr = False,
+ ):
+     """Flash-decoding phase 1: one program per (batch, kv_head, row block, kv split). The rows of a
+     kv head are its (query position, sibling q head) pairs packed densely (decode_row_layout), so a
+@@ -1217,6 +1218,13 @@ def _decode_split_body(
+ 
+     q_abs_0 = total_k_len - q_len
+     q_abs = q_abs_0 + row_q
++    if TREE_MASK:
++        # sinks holds 2 * q_len int32 entries: [0..q_len-1] = uint32 ancestor mask, [q_len..2*q_len-1] = depth
++        t_anc_mask = tl.load(sinks + row_q).to(tl.uint32)
++        t_depth = tl.load(sinks + q_len + row_q)
++        q_eff = q_abs_0 + t_depth
++    else:
++        q_eff = q_abs
+     qk_scale_log2e = scale * 1.4426950408889634
+ 
+     if D_REL > 0:
+@@ -1311,10 +1319,16 @@ def _decode_split_body(
+                 scores += bias.to(tl.float32) * 1.4426950408889634
+ 
+         valid = valid_row[:, None] & (offs_n[None, :] < n_end)
+-        if CAUSAL and q_len > 1:
++        if TREE_MASK:
++            rel_k = offs_n[None, :] - q_abs_0
++            in_prefix = offs_n[None, :] < q_abs_0
++            rel_clamped = tl.maximum(rel_k, 0)
++            in_tree = (rel_k >= 0) & (rel_k < q_len) & (((t_anc_mask[:, None] >> rel_clamped.to(tl.uint32)) & 1) != 0)
++            valid = valid & (in_prefix | in_tree)
++        elif CAUSAL and q_len > 1:
+             valid = valid & (offs_n[None, :] <= q_abs[:, None])
+         if WINDOW_LEFT >= 0:
+-            valid = valid & (offs_n[None, :] >= q_abs[:, None] - WINDOW_LEFT)
++            valid = valid & (offs_n[None, :] >= q_eff[:, None] - WINDOW_LEFT)
+         if WINDOW_RIGHT >= 0 and not CAUSAL:
+             valid = valid & (offs_n[None, :] <= q_abs[:, None] + WINDOW_RIGHT)
+         scores = tl.where(valid, scores, -float("inf"))
+@@ -1416,7 +1430,88 @@ def _paged_attn_decode_split_kernel(
+     BLOCK_N: tl.constexpr,
+ ):
+     _decode_split_body(
+-        q, k_cache, v_cache, block_table, cache_seqlens, out, partial_o, partial_ml, k_scales, v_scales, h32, split_len, num_pages_per_seq, num_splits, sinks, q, q, QCK, QCV, q_len, kv_append_len, n_q_heads, n_kv_heads, page_size, head_dim, HD_PAD, scale, CAUSAL, WINDOW_LEFT, WINDOW_RIGHT, SOFTCAP, FINAL, HAS_SINKS, BLOCK_ROWS, BLOCK_N, False, 0, 0, 16, 16,
++        q, k_cache, v_cache, block_table, cache_seqlens, out, partial_o, partial_ml, k_scales, v_scales, h32, split_len, num_pages_per_seq, num_splits, sinks, q, q, QCK, QCV, q_len, kv_append_len, n_q_heads, n_kv_heads, page_size, head_dim, HD_PAD, scale, CAUSAL, WINDOW_LEFT, WINDOW_RIGHT, SOFTCAP, FINAL, HAS_SINKS, BLOCK_ROWS, BLOCK_N, False, 0, 0, 16, 16, False,
++    )
++
++
++_tree_meta_bufs: dict[tuple[int, int], torch.Tensor] = {}
++_tree_meta_causal_bufs: dict[tuple[int, int], torch.Tensor] = {}
++
++
++def _make_causal_tree_meta(q_len: int, device: torch.device) -> torch.Tensor:
++    masks = []
++    for i in range(q_len):
++        m = (1 << (i + 1)) - 1
++        if m >= (1 << 31):
++            m -= (1 << 32)
++        masks.append(m)
++    depths = list(range(q_len))
++    return torch.tensor(masks + depths, dtype=torch.int32, device=device)
++
++
++def get_tree_meta(device: torch.device | int, q_len: int = 16) -> torch.Tensor:
++    """Static per-(device, q_len) buffer of 2*q_len int32s: [0..q_len-1] = uint32 ancestor mask,
++    [q_len..2*q_len-1] = depth. Initialized to standard causal lower-triangular mask."""
++    dev = torch.device(device) if not isinstance(device, torch.device) else device
++    idx = dev.index if dev.index is not None else 0
++    key = (idx, q_len)
++    buf = _tree_meta_bufs.get(key)
++    if buf is None:
++        with torch.inference_mode(False):
++            buf = _make_causal_tree_meta(q_len, dev)
++            _tree_meta_bufs[key] = buf
++            _tree_meta_causal_bufs[key] = buf.clone()
++    return buf
++
++
++def reset_tree_meta(device: torch.device | int, q_len: int = 16):
++    """Restore the static per-(device, q_len) tree_meta buffer back to standard causal triangle."""
++    dev = torch.device(device) if not isinstance(device, torch.device) else device
++    idx = dev.index if dev.index is not None else 0
++    key = (idx, q_len)
++    buf = _tree_meta_bufs.get(key)
++    if buf is not None:
++        buf.copy_(_tree_meta_causal_bufs[key], non_blocking=True)
++
++
++@triton.jit
++def _paged_attn_decode_split_kernel_tree(
++    q,
++    k_cache,
++    v_cache,
++    block_table,
++    cache_seqlens,
++    out,
++    partial_o,
++    partial_ml,
++    k_scales,
++    v_scales,
++    h32,
++    split_len,
++    num_pages_per_seq,
++    num_splits,
++    sinks,
++    QCK: tl.constexpr,
++    QCV: tl.constexpr,
++    q_len: tl.constexpr,
++    kv_append_len: tl.constexpr,
++    n_q_heads: tl.constexpr,
++    n_kv_heads: tl.constexpr,
++    page_size: tl.constexpr,
++    head_dim: tl.constexpr,
++    HD_PAD: tl.constexpr,
++    scale: tl.constexpr,
++    CAUSAL: tl.constexpr,
++    WINDOW_LEFT: tl.constexpr,
++    WINDOW_RIGHT: tl.constexpr,
++    SOFTCAP: tl.constexpr,
++    FINAL: tl.constexpr,
++    HAS_SINKS: tl.constexpr,
++    BLOCK_ROWS: tl.constexpr,
++    BLOCK_N: tl.constexpr,
++):
++    _decode_split_body(
++        q, k_cache, v_cache, block_table, cache_seqlens, out, partial_o, partial_ml, k_scales, v_scales, h32, split_len, num_pages_per_seq, num_splits, sinks, q, q, QCK, QCV, q_len, kv_append_len, n_q_heads, n_kv_heads, page_size, head_dim, HD_PAD, scale, CAUSAL, WINDOW_LEFT, WINDOW_RIGHT, SOFTCAP, FINAL, HAS_SINKS, BLOCK_ROWS, BLOCK_N, False, 0, 0, 16, 16, True,
+     )
+ 
+ 
+@@ -1735,7 +1830,19 @@ def paged_attn_triton_decode(
+     )
+     per_query = sink_rows or rel_extent > 0
+     d_rel_pad = max(16, triton.next_power_of_2(d_rel)) if d_rel > 0 else 16
+-    split_kernel = _paged_attn_decode_split_kernel_pq if per_query else _paged_attn_decode_split_kernel
++    use_tree = (
++        os.environ.get("EXL3_DFLASH2_TREE", "0") != "0"
++        and q_len == 16
++        and causal
++        and not per_query
++        and not has_sinks
++    )
++    if use_tree:
++        split_kernel = _paged_attn_decode_split_kernel_tree
++        sinks_split = get_tree_meta(q.device, q_len)
++    else:
++        split_kernel = _paged_attn_decode_split_kernel_pq if per_query else _paged_attn_decode_split_kernel
++        sinks_split = sinks
+ 
+     if qc is not None:
+         k_scales, v_scales, qck, qcv = qc
+@@ -1789,7 +1896,7 @@ def paged_attn_triton_decode(
+         args = (
+             q, k_cache, v_cache, block_table, cache_seqlens, out, partial_o, partial_ml,
+             k_scales, v_scales, h32,
+-            split_len, num_pages_per_seq, splits, sinks,
++            split_len, num_pages_per_seq, splits, sinks_split,
+         ) + ((rel, rel_bank) if per_query else ()) + (
+             qck, qcv, q_len, kv_append_len, n_q_heads, n_kv_heads,
+             page_size, head_dim, hd_pad, float(softmax_scale),
+@@ -1800,7 +1907,7 @@ def paged_attn_triton_decode(
+ 
+     with torch.cuda.device(q.device):
+         pick_key = (head_dim, hd_pad, qck, qcv, q_len, block_rows, h_blocks, bool(causal), window_left >= 0,
+-                    window_right >= 0, has_sinks, num_warps, num_stages, candidates[0]) + \
++                    window_right >= 0, has_sinks, use_tree, num_warps, num_stages, candidates[0]) + \
+                    ((sink_rows, rel_extent, d_rel, d_rel_pad) if per_query else ())
+         block_n = pick_config(
+             q.device, "paged_attn_decode", pick_key, candidates,
+diff --git c/exllamav3/modules/linear.py w/exllamav3/modules/linear.py
+index 2aab7a5..08503f5 100644
+--- c/exllamav3/modules/linear.py
++++ w/exllamav3/modules/linear.py
+@@ -828,10 +828,12 @@ class Linear(Module):
+         if lora_input is not None:
+             self.apply_lora(lora_input, x)
+ 
+-        if self.pre_scale != 1.0:
++        raw_head = bool(params and params.get("head_raw_logits"))
++        raw_unscaled = bool(params and params.get("head_raw_unscaled"))
++        if self.pre_scale != 1.0 and not raw_unscaled:
+             x *= self.pre_scale
+         # head_raw_logits: a drafter that applies its own softcap rule to the head's output (DFlash2)
+-        if self.softcap != 0.0 and not (params and params.get("head_raw_logits")):
++        if self.softcap != 0.0 and not raw_head:
+             ext.softcap(x, x, self.softcap)
+         if self.post_scale != 1.0:
+             x *= self.post_scale
+diff --git c/exllamav3/util/cuda_flags.py w/exllamav3/util/cuda_flags.py
+index 2376013..44e7245 100644
+--- c/exllamav3/util/cuda_flags.py
++++ w/exllamav3/util/cuda_flags.py
+@@ -46,6 +46,7 @@ HIP_EXCLUDED_SOURCES = {
+     "hgemm_f16acc.cu",      # fp16-accumulator hgemm (hgemm_f16acc): GeForce tensor-core PTX; RDNA uses rocm/wmma_gemm.cu
+     "igemm_had.cu",         # CUDA INT8 tensor-core GEMM with fused Hadamard epilogue + cublasLt INT8 path
+     "exl3_gemv_fp32.cu",    # CUDA cp.async / dp4a fp32-exact K=7/8 GEMV; RDNA uses rocm/quant/exl3_gemv_multirow_rdna.cu
++    "exl3_gemm_reg_m16.cu", # CUDA sm_86 register-staged warp-shuffle M<=16 GEMM (mul1 K=3,4)
+     "exl3_moe_coop_dp4a.cu",# CUDA 4-tile register-streaming dp4a fp32-exact MoE kernels (K <= 4, mul1)
+     # Replaced on ROCm by an implementation of the same interface under rocm/
+     "exl3_gemv.cu",         # -> rocm/quant/exl3_gemv_rdna.cu (exl3_gemv.cuh)

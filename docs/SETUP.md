@@ -39,25 +39,48 @@ git -C tabbyAPI checkout 993867f07e31d85599671e8bc3933ab3a0489fe5
 uv pip install --python .venv/bin/python ./tabbyAPI
 ```
 
-### Optional: Building the Ampere `sm_86` `M<=16` Kernel Patch
+### Option A (Zero Compiler): Apply the 6-Line DFlash-2 Raw-Head Fix to the Stock Wheel
 
-The default `./scripts/setup.sh` uses the prebuilt ExLlamaV3 `v1.7.4` wheel for
-fast, zero-compiler setup. To unlock an additional **+14% to +16% decode
-speedup** on `4.0 bpw` (and **+18% on `3.0 bpw`**) on RTX 3090 / Ampere
-(`sm_86`) with zero kernel/driver changes, build `exllamav3@v1.7.4` with
-[`../patches/exllamav3-sm86-reg-m16.patch`](../patches/exllamav3-sm86-reg-m16.patch)
+If you installed the prebuilt `exllamav3 v1.7.4` wheel via `./scripts/setup.sh`,
+you can unlock **+28% to +63% decode speedup** immediately with zero CUDA
+compilation by patching the two Python files in your `.venv` using
+[`../patches/exllamav3-dflash2-raw-head.patch`](../patches/exllamav3-dflash2-raw-head.patch):
+
+```bash
+SITE_DIR="$(.venv/bin/python -c 'import exllamav3, pathlib; print(pathlib.Path(exllamav3.__file__).resolve().parent.parent)')"
+patch -d "$SITE_DIR" -p1 < patches/exllamav3-dflash2-raw-head.patch
+```
+
+Toggle off anytime with `EXL3_DFLASH2_RAW_HEAD=0` for A/B comparison.
+
+### Option B (Fastest): Build the Full `sm_86` + Raw Head + Tree-16 Patch
+
+To unlock the full **307 tok/s HumanEval / 286 tok/s GSM8K / 266 tok/s sustained**
+performance on RTX 3090 / Ampere (`sm_86`) with zero kernel or driver changes,
+build `exllamav3@v1.7.4` with
+[`../patches/exllamav3-sm86-reg-m16-tree16.patch`](../patches/exllamav3-sm86-reg-m16-tree16.patch)
 (requires CUDA 12.8+ / 13.0 toolkit and GCC 13):
 
 ```bash
 git clone --branch v1.7.4 --depth 1 https://github.com/turboderp-org/exllamav3.git exllamav3-opt
-git -C exllamav3-opt apply ../patches/exllamav3-sm86-reg-m16.patch
+git -C exllamav3-opt apply ../patches/exllamav3-sm86-reg-m16-tree16.patch
 TORCH_CUDA_ARCH_LIST="8.6" MAX_JOBS=16 \
   .venv/bin/python -m pip install --no-build-isolation --no-deps ./exllamav3-opt
 ```
 
-The optimized `sm_86` kernels are enabled by default on Ampere (`EXL3_REG_M16=1`)
-and can be toggled off at runtime with `EXL3_REG_M16=0` for A/B verification.
-All other GPU architectures automatically fall through to stock ExLlamaV3 paths.
+*(If you only want the `sm_86` `M<=16` GEMM kernels without tree verification,
+[`../patches/exllamav3-sm86-reg-m16.patch`](../patches/exllamav3-sm86-reg-m16.patch)
+remains available as a standalone patch.)*
+
+Runtime environment toggles (all safe to switch without rebuilding):
+- `EXL3_REG_M16=1` (default `1` on `sm_86`; `0` falls back to stock ExLlamaV3 GEMM kernels)
+- `EXL3_DFLASH2_RAW_HEAD=1` (default `1`; `0` restores stock target `pre_scale`/`softcap` on draft head calls)
+- `EXL3_DFLASH2_TREE=16` (enable lossless 16-node speculative tree verification; `0` uses standard 16-token chain; `./scripts/serve.sh` defaults to `16` when running a patched build and is safely ignored by stock wheels)
+- `EXL3_DFLASH2_TREE_TEMP=1.65` (optional tree-branching temperature, defaults to `1.65` with raw head enabled)
+
+All non-Ampere GPU architectures automatically fall through to stock ExLlamaV3
+GEMM paths while still benefiting from `EXL3_DFLASH2_RAW_HEAD=1` and
+`EXL3_DFLASH2_TREE=16`.
 
 Download the pinned snapshots into `./models/`:
 

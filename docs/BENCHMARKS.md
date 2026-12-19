@@ -15,9 +15,10 @@ VRAM cap). Raw JSON receipts are preserved in [`../receipts/`](../receipts/).
 
 ## 2. Tested Engine & Quantization Matrix (512K & 1M)
 
-| Variant | Engine & Stack | Target + Draft Weights | Context | Peak VRAM | Step Time | Sustained Long-Form tok/s | Mixed-Prompt Median | Prefill (32K / 53K) | Cold Prefill 352K | Vision | Functional Checks |
+| Variant | Engine & Stack | Target + Draft Weights | Context | Peak VRAM | Step Time | Sustained Long-Form tok/s | Code & Prose Decode | Prefill (32K–56K) | Cold Prefill 352K | Vision | Functional Checks |
 |---|---|---|---|---|---|---|---|---|---|---|---|
-| **33-exl3-opt-4bpw-aktor-512k (Patched `sm_86` Winner)** | ExLlamaV3 `1.7.4` + `exllamav3-sm86-reg-m16.patch` + TabbyAPI (cu130) | Honkware `4.0bpw` + Aktor `4.0bpw-mixed` DFlash-2 | **512K** | **18.63 GiB** | **`27.1–27.7 ms`** (+16.7%) | **138.8** (15K-tok run) | **72–101** prose / **203–220** code | **2,685** (@53K) | **1,193** (+20.3%) | Yes (`1.55s`, 0 idle VRAM) | **6/6 PASS** (chat/reason/tools/ctx/speed) |
+| **35-exl3-opt-rawhead-tree16 (Full Patch Winner)** | ExLlamaV3 `1.7.4` + `exllamav3-sm86-reg-m16-tree16.patch` + TabbyAPI (cu130) | Honkware `4.0bpw` + Aktor `4.0bpw-mixed` DFlash-2 | **512K** | **18.74 GiB** | **`28.0 ms`** | **266.3** (`7,801` tok @ `temp=0.8`) | **307.3** HumanEval / **285.5** GSM8K / **146–290** code / **102–126** prose | **2,626** (@56K) | **1,148** | Yes (`1.09s`, 0 idle VRAM) | **HumanEval-40 39/40, GSM8K-40 40/40, 6/6 stress PASS** |
+| `33-exl3-opt-4bpw-aktor-512k` (`sm_86` `reg_m16` only) | ExLlamaV3 `1.7.4` + `exllamav3-sm86-reg-m16.patch` + TabbyAPI (cu130) | Honkware `4.0bpw` + Aktor `4.0bpw-mixed` DFlash-2 | **512K** | **18.63 GiB** | `27.1–27.7 ms` (+16.7%) | 138.8 (15K-tok run) | **179.6** HumanEval / **166.0** GSM8K / 72–101 prose / 203–220 code | **2,685** (@53K) | **1,193** (+20.3%) | Yes (`1.55s`, 0 idle VRAM) | **6/6 PASS** (chat/reason/tools/ctx/speed) |
 | **31-exl3-4bpw-aktor-512k (Stock Wheel Winner)** | ExLlamaV3 `1.7.4` + TabbyAPI (cu128 wheel) | Honkware `4.0bpw` + Aktor `4.0bpw-mixed` DFlash-2 | **512K** | **18.65 GiB** | `30.8–32.4 ms` | **134.4** (30s) / **151.5** (full) | 70.4 (`173–198` direct code) | **2,967** (32K) / **2,711** (53K) | **992** | Yes (`1.53s`, 0 idle VRAM) | **6/6 PASS** |
 | **32-exl3-4bpw-aktor-1m (1M Winner)** | ExLlamaV3 `1.7.4` + TabbyAPI | Honkware `4.0bpw` + Aktor `4.0bpw-mixed` DFlash-2 | **1M** (`1,049,600`) | **20.43 GiB** | `32.4 ms` (stock) | ~130–150 | 68.8 | **2,953** (32K) | **970** (@500K) | Yes (0 idle VRAM) | 3/3 needles @ 500K & 908K |
 | `13-exl3-4bpw-512k` | ExLlamaV3 `1.7.4` + TabbyAPI | Honkware `4.0bpw` + SharkQuant `5.0bpw` DFlash-2 | 512K | 18.65 GiB | ~32.5 ms | 127.0 (30s) / 145.7 (full) | 69.8 | 2,977 (32K) | 996 | Yes | 6/6 PASS |
@@ -73,6 +74,34 @@ All measurements below used interleaved `C → A → C` controls (`EXL3_REG_M16=
 | Live TabbyAPI 512K HTTP (default reasoning, `temp=0`) | Technical Prose (`768` tok) | `61.0 tok/s` (`32.42 ms/step`, `ml=1.98`) | **`71.7 tok/s`** (`27.77 ms/step`, `ml=1.99`) | **+17.5%** |
 | Live TabbyAPI 512K HTTP (default reasoning, `temp=0`) | Long Essay (`768` tok) | `89.5 tok/s` (`32.50 ms/step`, `ml=2.91`) | **`101.2 tok/s`** (`27.80 ms/step`, `ml=2.81`) | **+13.1%** |
 
+## 2c. DFlash-2 Raw-Head Fix + Lossless 16-Node Tree (`patches/exllamav3-sm86-reg-m16-tree16.patch`)
+
+After saturating `sm_86` HBM bandwidth (~92% peak at `27.2–27.7 ms/step`), we
+targeted **accepted tokens per step (`mean_len`)** across two breakthroughs:
+
+1. **Draft `lm_head` logit-scale fix (`EXL3_DFLASH2_RAW_HEAD=1`, 6-line pure Python patch [`../patches/exllamav3-dflash2-raw-head.patch`](../patches/exllamav3-dflash2-raw-head.patch)):**
+   Muse Glimmer 1.5's target `lm_head` applies `pre_scale = 0.196116` (`1/sqrt(26)`)
+   and `softcap = 20.0`. Because `DFlash2Config` left `output_multiplier=1.0`
+   and `final_logit_softcapping=0.0`, stock ExLlamaV3 fed 5.1x-shrunk unary
+   logits into `DFlash2Selector`, letting the unscaled pairwise term dominate
+   candidate selection. Bypassing `pre_scale` and `softcap` on draft-only head
+   calls gave **+28% to +63%** speedup on `chain-16` alone with zero target
+   logit impact.
+2. **Lossless 16-node multi-branch tree verification (`EXL3_DFLASH2_TREE=16`, default `T=1.65`):**
+   Builds a 16-node probability tree on GPU (`dflash2_selector_tree`, `~153 us`)
+   from the existing draft block logits (zero extra draft forward pass), verifies
+   it with custom `TREE_MASK` across both graphed SWA-2048 ring layers and eager
+   global Q4 layers inside the same `M=16` target pass (`28.0 ms/step`, only
+   `+0.3 ms`), and compacts non-contiguous accepted KV rows in place with a
+   single race-free CUDA kernel (`compact_kv_rows`).
+
+Full A/B evaluation tables (including HumanEval-40 `39/40` @ `307.3 tok/s`,
+GSM8K-40 `40/40` @ `285.5 tok/s`, live HTTP `xhigh`/`low` reasoning, Layer 0
+`0.000000` parity, forced SWA-ring/page-boundary compaction, 100% prefix-cache
+reuse, and 352K cold needle recall) are documented in
+[`./EVALS.md`](./EVALS.md) and
+[`../receipts/35-exl3-opt-rawhead-tree16-eval.json`](../receipts/35-exl3-opt-rawhead-tree16-eval.json).
+
 ## 3. Full 1M Context Depth & Needle Verification (`32-exl3-4bpw-aktor-dflash-1m`)
 
 Receipt: [`../receipts/14-exl3-4bpw-1m-depth.json`](../receipts/14-exl3-4bpw-1m-depth.json)
@@ -104,6 +133,8 @@ speculative verification batch sizes:
 
 ## 5. Rejected / Negative Experiments (Do Not Repeat)
 
+- **32-node speculative tree (`reg_m32` + `tree-32`):** Full `M=32` register-staged GEMM (`35.86 → 31.29 ms`) + 32-node tree passed 6/6 parity, but `37.9–40.0 ms/step` (`+37%` step cost vs `tree-16`) only yielded `+0%–17%` `mean_len`, losing decisively to `tree-16` across every workload.
+- **NoPE global `BC_Attention` CUDA graph capture:** Profiled at only `0.018 ms/layer` (`0.23 ms/step`, `<0.8%`); skipped to keep the patch minimal.
 - **ExLlamaV3 `sparse_draft_head=32768` (both unseeded and BPE-order pre-seeded):** Cold thrashing (-18%), and even BPE-order 16K–48K pre-seeding saw 5–11% miss rates vs the 0.39% breakeven required for DFlash-2 (which calls `lm_head` only once per 15-token block), causing auto-disable.
 - **Ampere `INT8 MMA m16n8k32.s8.u8` for `exl3_gemm`:** Compiled cleanly (`err=0.012`), but lost by `1.3–1.7 ms` to our FP16-accum register-staged warp-shuffle kernel (`err=0.00275`) while adding activation quantization error.
 - **FP32-accum (`mma.f32.f16.f16.f32`) in `reg_m16`:** Cost `+1.15 ms/iter` (`27.64 → 28.79 ms/iter`) on consumer RTX 3090 due to 2:1 FP32-accum Tensor Core throttling vs FP16-accum with periodic FP32 fold.

@@ -1,0 +1,31 @@
+{
+  "label": "00-baseline-muse-stock-128k",
+  "endpoint": "http://127.0.0.1:8000",
+  "ctx_target": 131072,
+  "wall_s": 0.01,
+  "passed_strict_sybil": false,
+  "proof": {
+    "gates": "load",
+    "tps": 0,
+    "prefill": null,
+    "served": null
+  },
+  "evidence": {
+    "ok": {
+      "load": true,
+      "chat": false
+    },
+    "spec": null,
+    "chat": {
+      "error": "<HTTPError 429: 'Too Many Requests'>"
+    }
+  },
+  "local_tokenizer_speed_audit": null,
+  "gpu_telemetry": {
+    "peak_vram_mib": 20160,
+    "min_free_vram_mib": 3984,
+    "max_temp_c": 72,
+    "max_power_w": 394.97,
+    "samples": 1
+  }
+}

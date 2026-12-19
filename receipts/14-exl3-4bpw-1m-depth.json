@@ -1,0 +1,40 @@
+[
+  {
+    "target_tokens": 500000,
+    "prompt_tokens": 498627,
+    "completion_tokens": 256,
+    "ttft_s": 513.88,
+    "prefill_tps": 970.3,
+    "decode_tps": 26.41,
+    "retrieval": "3/3",
+    "codes": [
+      "FQ1Z0P2T",
+      "CQB78ML1",
+      "HGGMW8H8"
+    ],
+    "peak_vram_mib": 20596,
+    "min_free_mib": 3548,
+    "max_temp_c": 82,
+    "max_power_w": 419.02,
+    "error": null
+  },
+  {
+    "target_tokens": 900000,
+    "prompt_tokens": 907893,
+    "completion_tokens": 256,
+    "ttft_s": 1479.65,
+    "prefill_tps": 613.6,
+    "decode_tps": 17.78,
+    "retrieval": "3/3",
+    "codes": [
+      "UH87QXHH",
+      "KYH8CGD1",
+      "NQLWOHPK"
+    ],
+    "peak_vram_mib": 20596,
+    "min_free_mib": 3548,
+    "max_temp_c": 83,
+    "max_power_w": 418.47,
+    "error": null
+  }
+]

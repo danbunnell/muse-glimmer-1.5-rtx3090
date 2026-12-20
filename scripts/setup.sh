@@ -6,8 +6,8 @@ cd "$ROOT"
 
 EXL3_WHL="https://github.com/turboderp-org/exllamav3/releases/download/v1.7.5/exllamav3-1.7.5+cu128.torch2.10.0-cp312-cp312-linux_x86_64.whl"
 TABBY_COMMIT="993867f07e31d85599671e8bc3933ab3a0489fe5"
-TARGET_REPO="Honkware/Muse-Glimmer-1.5-30B-exl3-4.0bpw"
-TARGET_REV="c35e535241be1ea1dd4c5d4b4a9b8a64994dbce2"
+TARGET_REPO="aktor-lab/Muse-Glimmer-1.5-30B-EXL3-4.0bpw"
+TARGET_REV="6c8e10a5c7f57d1195f5384464db80d64c343005"
 DRAFT_REPO="aktor-lab/Muse-Glimmer-1.5-30B-assistant-EXL3-4.0bpw-mixed"
 DRAFT_REV="8412b274ab5db8d7e8ef2603a87ad240fed26adb"
 
@@ -46,7 +46,7 @@ from huggingface_hub import snapshot_download
 snapshot_download(
     repo_id="${TARGET_REPO}",
     revision="${TARGET_REV}",
-    local_dir="${MODELS_DIR}/Muse-Glimmer-1.5-30B-exl3-4.0bpw",
+    local_dir="${MODELS_DIR}/Muse-Glimmer-1.5-30B-EXL3-4.0bpw",
 )
 snapshot_download(
     repo_id="${DRAFT_REPO}",

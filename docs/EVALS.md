@@ -7,7 +7,10 @@ against real benchmarks, numerical parity checks, and long-context stress tests
 on a single **NVIDIA RTX 3090 24 GB**.
 
 Raw JSON receipts for these runs are stored in
-[`../receipts/35-exl3-opt-rawhead-tree16-eval.json`](../receipts/35-exl3-opt-rawhead-tree16-eval.json).
+[`../receipts/35-exl3-opt-rawhead-tree16-eval.json`](../receipts/35-exl3-opt-rawhead-tree16-eval.json)
+(initial Honkware `4.0bpw` A/B) and
+[`../receipts/36-exl3-aktor-4bpw-512k-eval.json`](../receipts/36-exl3-aktor-4bpw-512k-eval.json)
+(current default `aktor-lab/Muse-Glimmer-1.5-30B-EXL3-4.0bpw@6c8e10a5` with image-calibrated 6-bit vision: HumanEval-40 **40/40 @ 305.2 tok/s**, GSM8K-40 **39/40 @ 283.5 tok/s**, 90.5K cold recall @ `2,321.5 tok/s`, 352K cold needle @ `1,080–1,082 tok/s`, vision `0.96–1.01 s`, stock `v1.7.5` sustained decode `130.9 tok/s`).
 
 ---
 

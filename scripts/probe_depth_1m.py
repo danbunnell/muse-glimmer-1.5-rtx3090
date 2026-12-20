@@ -123,7 +123,7 @@ def run_one(endpoint, model, tok, target_tokens, seed, max_tokens=256, reasoning
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--endpoint", default="http://127.0.0.1:8000")
-    ap.add_argument("--model", default="Muse-Glimmer-1.5-30B-exl3-4.0bpw")
+    ap.add_argument("--model", default="Muse-Glimmer-1.5-30B-EXL3-4.0bpw")
     ap.add_argument("--tokenizer", required=True)
     ap.add_argument("--depths", default="500000,900000")
     ap.add_argument("--reasoning-effort", default="low")

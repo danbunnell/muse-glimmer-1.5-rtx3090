@@ -17,15 +17,15 @@ offloading.
 
 | Profile | Context | Peak VRAM (Free) | Step Time | Decode (Prose) | Decode (Code) | Prefill (Short / Deep) | Vision | Quality |
 |---|---|---|---|---|---|---|---|---|
-| **512K Full Patch (Fastest)** | 512K | **18.7 GiB** (~4.8 free) | **28.0 ms** | **102–126 tok/s** (266 sustained) | **307 tok/s** HumanEval (286 GSM8K) | 2,626 (@56K) / 1,148 (@352K) | Yes (1.09s) | HumanEval 39/40, GSM8K 40/40 ([Evals](./docs/EVALS.md)) |
-| **512K Stock Wheel (`v1.7.5`, Easiest)** | 512K | **18.7 GiB** (~5.0 free) | 31–32 ms | **73–90 tok/s** (HTTP) | **152–171 tok/s** (HTTP) | 2,967 (@32K) / 992 (@352K) | Yes (1.53s) | +0.97% PPL vs BF16 |
+| **512K Full Patch (Fastest)** | 512K | **18.7–19.0 GiB** (~4.6–4.8 free) | **28.0 ms** | **102–175 tok/s** (234–266 sustained) | **305–307 tok/s** HumanEval (284–286 GSM8K) | 2,322 (@91K) / 1,082–1,148 (@352K) | Yes (0.96s) | HumanEval 40/40, GSM8K 39/40 ([Evals](./docs/EVALS.md)) |
+| **512K Stock Wheel (`v1.7.5`, Easiest)** | 512K | **18.9 GiB** (~4.7 free) | 31–32 ms | **130.9 tok/s** (30s sustained) | **152–171 tok/s** (HTTP) | 2,967 (@32K) / 1,080 (@352K) | Yes (1.01s) | +0.06% PPL vs BF16, 6/6 gates PASS |
 | **1M Max Context** | 1M | **20.4 GiB** (~3.1 free) | 28.0 / 32.4 ms | ~100–125 tok/s (17.8 @ 908K) | ~300 tok/s (short ctx) | 2,953 (@32K) / 970 (@500K) | Yes | 3/3 needles @ 500K & 908K |
 
 *Structured code accepts more draft tokens per step than open prose; **Step Time**
 is the fixed GPU latency per step across all prompts.*
 
 - **Engine:** `ExLlamaV3 v1.7.5` + `TabbyAPI` (zero-compile wheel — includes our merged DFlash-2 draft fix from [`exllamav3#803`](https://github.com/turboderp-org/exllamav3/pull/803)).
-- **Weights:** `4.0 bpw` EXL3 target + calibrated `4.0 bpw` DFlash-2 draft + offloaded 6-bit vision (`0 MiB` idle VRAM).
+- **Weights:** `aktor-lab` `4.0 bpw` EXL3 target (append-only history, `SHA256SUMS.txt`, image-calibrated 6-bit vision) + calibrated `4.0 bpw` DFlash-2 draft (`0 MiB` idle vision VRAM).
 - **Opt-in CUDA patch:** [RTX 3090 + Tree-16 patch](./patches/exllamav3-sm86-reg-m16-tree16.patch) for the fastest `307 tok/s` numbers (user-space only).
 - **Pure C++ alternative:** Need lowest short-prompt latency or no Python? See [docs/LLAMA_CPP.md](./docs/LLAMA_CPP.md).
 
@@ -59,7 +59,7 @@ Verify text and vision:
 ```bash
 curl -s http://127.0.0.1:8000/v1/chat/completions \
   -H 'Content-Type: application/json' \
-  -d '{"model":"Muse-Glimmer-1.5-30B-exl3-4.0bpw","messages":[{"role":"user","content":"Say hello in five words."}],"max_tokens":64}' \
+  -d '{"model":"Muse-Glimmer-1.5-30B-EXL3-4.0bpw","messages":[{"role":"user","content":"Say hello in five words."}],"max_tokens":64}' \
   | jq -r '.choices[0].message.content'
 
 .venv/bin/python scripts/verify_vision.py

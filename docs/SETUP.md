@@ -16,9 +16,8 @@
 
 | Role | Repo & Exact Revision | Size | License |
 |---|---|---|---|
-| Target (4.0 bpw EXL3 + 6-bit Vision) | `Honkware/Muse-Glimmer-1.5-30B-exl3-4.0bpw@c35e535241be1ea1dd4c5d4b4a9b8a64994dbce2` | 17.78 GB | Apache-2.0 |
+| Target (4.0 bpw EXL3 + Image-Calibrated 6-bit Vision) | `aktor-lab/Muse-Glimmer-1.5-30B-EXL3-4.0bpw@6c8e10a5c7f57d1195f5384464db80d64c343005` | 17.86 GB | Apache-2.0 |
 | Draft (Calibrated 4.0 bpw mixed DFlash-2) | `aktor-lab/Muse-Glimmer-1.5-30B-assistant-EXL3-4.0bpw-mixed@8412b274ab5db8d7e8ef2603a87ad240fed26adb` | 1.71 GB | Apache-2.0 |
-| Optional Target Drop-In (BF16 Vision, +0.06% PPL delta) | `aktor-lab/Muse-Glimmer-1.5-30B-EXL3-4.0bpw@0212845141565f02b3e7f3a68ce8e451211fc76c` | ~15.1 GB | Apache-2.0 |
 
 ## 2. Manual / Custom Installation
 
@@ -78,9 +77,9 @@ GEMM paths while still benefiting from `EXL3_DFLASH2_TREE=16`.
 Download the pinned snapshots into `./models/`:
 
 ```bash
-.venv/bin/huggingface-cli download Honkware/Muse-Glimmer-1.5-30B-exl3-4.0bpw \
-  --revision c35e535241be1ea1dd4c5d4b4a9b8a64994dbce2 \
-  --local-dir models/Muse-Glimmer-1.5-30B-exl3-4.0bpw
+.venv/bin/huggingface-cli download aktor-lab/Muse-Glimmer-1.5-30B-EXL3-4.0bpw \
+  --revision 6c8e10a5c7f57d1195f5384464db80d64c343005 \
+  --local-dir models/Muse-Glimmer-1.5-30B-EXL3-4.0bpw
 
 .venv/bin/huggingface-cli download aktor-lab/Muse-Glimmer-1.5-30B-assistant-EXL3-4.0bpw-mixed \
   --revision 8412b274ab5db8d7e8ef2603a87ad240fed26adb \
@@ -107,5 +106,5 @@ custom `PORT` env var passed to `./scripts/serve.sh`):
 
 - **Base URL:** `http://127.0.0.1:8000/v1`
 - **API Key:** any non-empty placeholder (auth is disabled by default for localhost binding)
-- **Model ID:** `Muse-Glimmer-1.5-30B-exl3-4.0bpw`
+- **Model ID:** `Muse-Glimmer-1.5-30B-EXL3-4.0bpw`
 - **Recommended sampling defaults:** `temperature: 0.6` (or `0.0` for deterministic coding/tool tests), `reasoning_effort: "low"` for faster interactive replies or `"medium"`/`"high"` for deep reasoning.

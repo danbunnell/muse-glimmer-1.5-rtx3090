@@ -26,9 +26,9 @@ responsible for complying with each upstream license and usage policy:
 |---|---|---|
 | Base model (`Muse-Glimmer-1.5-30B`) | [meta-models/Muse-Glimmer-1.5-30B](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B) | Apache-2.0 + Meta [USAGE_POLICY.md](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B/blob/main/USAGE_POLICY.md) |
 | Official GGUF / QAD weights | [meta-models/Muse-Glimmer-1.5-30B-GGUF](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-GGUF) | Apache-2.0 + Meta Usage Policy |
-| EXL3 4.0 bpw target weights | [Honkware/Muse-Glimmer-1.5-30B-exl3-4.0bpw](https://huggingface.co/Honkware/Muse-Glimmer-1.5-30B-exl3-4.0bpw) | Apache-2.0 |
+| EXL3 4.0 bpw target weights (default, image-calibrated 6-bit vision) | [aktor-lab/Muse-Glimmer-1.5-30B-EXL3-4.0bpw](https://huggingface.co/aktor-lab/Muse-Glimmer-1.5-30B-EXL3-4.0bpw) | Apache-2.0 |
 | EXL3 4.0 bpw calibrated DFlash-2 draft weights | [aktor-lab/Muse-Glimmer-1.5-30B-assistant-EXL3-4.0bpw-mixed](https://huggingface.co/aktor-lab/Muse-Glimmer-1.5-30B-assistant-EXL3-4.0bpw-mixed) | Apache-2.0 |
-| Optional EXL3 4.0 bpw / 3.0 bpw target weights | [aktor-lab/Muse-Glimmer-1.5-30B-EXL3-4.0bpw](https://huggingface.co/aktor-lab/Muse-Glimmer-1.5-30B-EXL3-4.0bpw), [aktor-lab/Muse-Glimmer-1.5-30B-EXL3-3.0bpw](https://huggingface.co/aktor-lab/Muse-Glimmer-1.5-30B-EXL3-3.0bpw) | Apache-2.0 |
+| Earlier baseline EXL3 target weights (historical receipts `13`–`35`) | [Honkware/Muse-Glimmer-1.5-30B-exl3-4.0bpw](https://huggingface.co/Honkware/Muse-Glimmer-1.5-30B-exl3-4.0bpw), [aktor-lab/Muse-Glimmer-1.5-30B-EXL3-3.0bpw](https://huggingface.co/aktor-lab/Muse-Glimmer-1.5-30B-EXL3-3.0bpw) | Apache-2.0 |
 | ExLlamaV3 inference engine | [turboderp-org/exllamav3](https://github.com/turboderp-org/exllamav3) | MIT |
 | TabbyAPI OpenAI server | [theroyallab/tabbyAPI](https://github.com/theroyallab/tabbyAPI) | MIT |
 | `llama.cpp` inference engine (runner-up) | [ggml-org/llama.cpp](https://github.com/ggml-org/llama.cpp) | MIT |

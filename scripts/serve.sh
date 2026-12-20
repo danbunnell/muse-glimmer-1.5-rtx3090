@@ -36,7 +36,7 @@ network:
 
 model:
   model_dir: ${MODELS_DIR}
-  model_name: Muse-Glimmer-1.5-30B-exl3-4.0bpw
+  model_name: Muse-Glimmer-1.5-30B-EXL3-4.0bpw
   max_seq_len: ${CTX}
   cache_size: ${CTX}
   cache_mode: 4,4

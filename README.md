@@ -18,15 +18,15 @@ offloading.
 | Profile | Context | Peak VRAM (Free) | Step Time | Decode (Prose) | Decode (Code) | Prefill (Short / Deep) | Vision | Quality |
 |---|---|---|---|---|---|---|---|---|
 | **512K Full Patch (Fastest)** | 512K | **18.7 GiB** (~4.8 free) | **28.0 ms** | **102–126 tok/s** (266 sustained) | **307 tok/s** HumanEval (286 GSM8K) | 2,626 (@56K) / 1,148 (@352K) | Yes (1.09s) | HumanEval 39/40, GSM8K 40/40 ([Evals](./docs/EVALS.md)) |
-| **512K Stock Wheel (Easiest)** | 512K | **18.7 GiB** (~5.0 free) | 31–32 ms | 61–90 tok/s (+28–63% w/ 6-line fix) | 173–198 tok/s (+28–63% w/ 6-line fix) | 2,967 (@32K) / 992 (@352K) | Yes (1.53s) | +0.97% PPL vs BF16 |
+| **512K Stock Wheel (`v1.7.5`, Easiest)** | 512K | **18.7 GiB** (~5.0 free) | 31–32 ms | **73–90 tok/s** (HTTP) | **152–171 tok/s** (HTTP) | 2,967 (@32K) / 992 (@352K) | Yes (1.53s) | +0.97% PPL vs BF16 |
 | **1M Max Context** | 1M | **20.4 GiB** (~3.1 free) | 28.0 / 32.4 ms | ~100–125 tok/s (17.8 @ 908K) | ~300 tok/s (short ctx) | 2,953 (@32K) / 970 (@500K) | Yes | 3/3 needles @ 500K & 908K |
 
 *Structured code accepts more draft tokens per step than open prose; **Step Time**
 is the fixed GPU latency per step across all prompts.*
 
-- **Engine:** `ExLlamaV3 v1.7.4` + `TabbyAPI` (zero-compile wheels by default).
+- **Engine:** `ExLlamaV3 v1.7.5` + `TabbyAPI` (zero-compile wheel — includes our merged DFlash-2 draft fix from [`exllamav3#803`](https://github.com/turboderp-org/exllamav3/pull/803)).
 - **Weights:** `4.0 bpw` EXL3 target + calibrated `4.0 bpw` DFlash-2 draft + offloaded 6-bit vision (`0 MiB` idle VRAM).
-- **Patches (opt-in):** [6-line Python fix](./patches/exllamav3-dflash2-raw-head.patch) (works on stock wheels, no compiler) or [full RTX 3090 + Tree-16 patch](./patches/exllamav3-sm86-reg-m16-tree16.patch) (fastest, user-space only).
+- **Opt-in CUDA patch:** [RTX 3090 + Tree-16 patch](./patches/exllamav3-sm86-reg-m16-tree16.patch) for the fastest `307 tok/s` numbers (user-space only).
 - **Pure C++ alternative:** Need lowest short-prompt latency or no Python? See [docs/LLAMA_CPP.md](./docs/LLAMA_CPP.md).
 
 ## 512K vs 1M Tradeoffs
@@ -65,17 +65,19 @@ curl -s http://127.0.0.1:8000/v1/chat/completions \
 .venv/bin/python scripts/verify_vision.py
 ```
 
-See [docs/SETUP.md](./docs/SETUP.md) for the 6-line wheel patch, full CUDA build
-steps, and client setup.
+See [docs/SETUP.md](./docs/SETUP.md) for full version pins, optional CUDA
+build steps, and client setup.
 
 ## Main Learnings
 
 1. **1M context is cheap here:** Only 13 of 52 layers store full global history
    (39 use a fixed 2,048-token window). With 4-bit KV cache, doubling context
    from 512K to 1M adds only **~1.8 GiB** of VRAM.
-2. **A 6-line draft bug cost +28% to +63% speed:** Stock ExLlamaV3 shrank draft
-   logits by 5x before the DFlash-2 selector ran. Fixing that on draft-only calls
-   unlocks a large free speedup with zero impact on model output.
+2. **A 6-line draft bug cost +28% to +63% speed (now fixed upstream):**
+   ExLlamaV3 `v1.7.4` shrank draft logits by 5x before the DFlash-2 selector
+   ran. Our fix was merged upstream into **`ExLlamaV3 v1.7.5`**
+   ([PR #803](https://github.com/turboderp-org/exllamav3/pull/803)), so the
+   default wheel now includes it out of the box.
 3. **16-node speculative trees beat chains (and 32-node trees):** Checking a
    16-node probability tree fits inside the same verification step (+0.3 ms) and
    rescues missed tokens on alternate branches. A 32-node tree slowed steps by
@@ -104,7 +106,7 @@ steps, and client setup.
 
 - **[docs/EVALS.md](./docs/EVALS.md)** — HumanEval-40, GSM8K-40, HTTP A/B tables, kernel parity, KV compaction, prefix-cache, concurrency, vision, and 352K needle checks.
 - **[docs/BENCHMARKS.md](./docs/BENCHMARKS.md)** — Full engine/quant test matrix, RTX 3090 roofline, kernel hill-climb log, and rejected experiments.
-- **[docs/SETUP.md](./docs/SETUP.md)** — Exact version pins, 6-line wheel patch, full CUDA build instructions, and portability guide.
+- **[docs/SETUP.md](./docs/SETUP.md)** — Exact version pins, optional CUDA build instructions, and portability guide.
 - **[docs/LLAMA_CPP.md](./docs/LLAMA_CPP.md)** — Pure C++ `llama.cpp` Ampere setup.
 - **[receipts/](./receipts/)** — Raw JSON benchmark and eval outputs.
 - **[NOTICE.md](./NOTICE.md)** — Disclaimer and upstream licenses.

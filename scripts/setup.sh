@@ -4,7 +4,7 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT"
 
-EXL3_WHL="https://github.com/turboderp-org/exllamav3/releases/download/v1.7.4/exllamav3-1.7.4+cu128.torch2.10.0-cp312-cp312-linux_x86_64.whl"
+EXL3_WHL="https://github.com/turboderp-org/exllamav3/releases/download/v1.7.5/exllamav3-1.7.5+cu128.torch2.10.0-cp312-cp312-linux_x86_64.whl"
 TABBY_COMMIT="993867f07e31d85599671e8bc3933ab3a0489fe5"
 TARGET_REPO="Honkware/Muse-Glimmer-1.5-30B-exl3-4.0bpw"
 TARGET_REV="c35e535241be1ea1dd4c5d4b4a9b8a64994dbce2"
@@ -27,7 +27,7 @@ echo "==> Installing pinned PyTorch 2.10.0+cu128"
 "${PIP_INSTALL[@]}" --index-url https://download.pytorch.org/whl/cu128 \
   torch==2.10.0+cu128 torchvision==0.25.0+cu128
 
-echo "==> Installing pinned ExLlamaV3 1.7.4 wheel + tokenizer/vision deps"
+echo "==> Installing pinned ExLlamaV3 1.7.5 wheel + tokenizer/vision deps"
 "${PIP_INSTALL[@]}" "$EXL3_WHL" tokenizers==0.23.3 pillow huggingface_hub
 
 echo "==> Cloning/pinning TabbyAPI ($TABBY_COMMIT)"

@@ -8,8 +8,8 @@
 |---|---|---|
 | Python | `3.12` | Tested on Linux x86_64 |
 | PyTorch | `torch==2.10.0+cu128` | Installed from `https://download.pytorch.org/whl/cu128` |
-| ExLlamaV3 | `exllamav3==1.7.4+cu128.torch2.10.0` | Prebuilt wheel from `turboderp-org/exllamav3` releases |
-| Tokenizers | `tokenizers==0.23.3` | Required by ExLlamaV3 1.7.4 / Muse Glimmer tokenizer |
+| ExLlamaV3 | `exllamav3==1.7.5+cu128.torch2.10.0` | Prebuilt wheel from `turboderp-org/exllamav3` releases (includes our merged DFlash-2 logit-scale fix from PR #803) |
+| Tokenizers | `tokenizers==0.23.3` | Required by ExLlamaV3 / Muse Glimmer tokenizer |
 | TabbyAPI | `theroyallab/tabbyAPI@993867f07e31d85599671e8bc3933ab3a0489fe5` | OpenAI-compatible server with vision offload & DFlash-2 |
 
 ### Hugging Face Model Weights (Pinned Revisions)
@@ -31,7 +31,7 @@ uv pip install --python .venv/bin/python \
   torch==2.10.0+cu128 torchvision==0.25.0+cu128
 
 uv pip install --python .venv/bin/python \
-  "https://github.com/turboderp-org/exllamav3/releases/download/v1.7.4/exllamav3-1.7.4+cu128.torch2.10.0-cp312-cp312-linux_x86_64.whl" \
+  "https://github.com/turboderp-org/exllamav3/releases/download/v1.7.5/exllamav3-1.7.5+cu128.torch2.10.0-cp312-cp312-linux_x86_64.whl" \
   tokenizers==0.23.3 pillow huggingface_hub
 
 git clone https://github.com/theroyallab/tabbyAPI.git
@@ -39,21 +39,15 @@ git -C tabbyAPI checkout 993867f07e31d85599671e8bc3933ab3a0489fe5
 uv pip install --python .venv/bin/python ./tabbyAPI
 ```
 
-### Option A (Zero Compiler): Apply the 6-Line DFlash-2 Raw-Head Fix to the Stock Wheel
+### Upstream Note: DFlash-2 Logit-Scale Fix
 
-If you installed the prebuilt `exllamav3 v1.7.4` wheel via `./scripts/setup.sh`,
-you can unlock **+28% to +63% decode speedup** immediately with zero CUDA
-compilation by patching the two Python files in your `.venv` using
-[`../patches/exllamav3-dflash2-raw-head.patch`](../patches/exllamav3-dflash2-raw-head.patch):
+Our 6-line DFlash-2 draft `lm_head` logit-scale fix (`+28% to +63%` decode
+speedup on Muse Glimmer 1.5) was **merged upstream in
+[`turboderp-org/exllamav3#803`](https://github.com/turboderp-org/exllamav3/pull/803)**
+and is included out of the box in the default `v1.7.5` prebuilt wheel installed
+by `./scripts/setup.sh` — no manual patch needed.
 
-```bash
-SITE_DIR="$(.venv/bin/python -c 'import exllamav3, pathlib; print(pathlib.Path(exllamav3.__file__).resolve().parent.parent)')"
-patch -d "$SITE_DIR" -p1 < patches/exllamav3-dflash2-raw-head.patch
-```
-
-Toggle off anytime with `EXL3_DFLASH2_RAW_HEAD=0` for A/B comparison.
-
-### Option B (Fastest): Build the Full `sm_86` + Raw Head + Tree-16 Patch
+### Optional (Fastest): Build the Full `sm_86` + Tree-16 Patch
 
 To unlock the full **307 tok/s HumanEval / 286 tok/s GSM8K / 266 tok/s sustained**
 performance on RTX 3090 / Ampere (`sm_86`) with zero kernel or driver changes,
@@ -70,17 +64,16 @@ TORCH_CUDA_ARCH_LIST="8.6" MAX_JOBS=16 \
 
 *(If you only want the `sm_86` `M<=16` GEMM kernels without tree verification,
 [`../patches/exllamav3-sm86-reg-m16.patch`](../patches/exllamav3-sm86-reg-m16.patch)
-remains available as a standalone patch.)*
+remains available as a standalone patch on `v1.7.4`.)*
 
 Runtime environment toggles (all safe to switch without rebuilding):
 - `EXL3_REG_M16=1` (default `1` on `sm_86`; `0` falls back to stock ExLlamaV3 GEMM kernels)
-- `EXL3_DFLASH2_RAW_HEAD=1` (default `1`; `0` restores stock target `pre_scale`/`softcap` on draft head calls)
+- `EXL3_DFLASH2_RAW_HEAD=1` (default `1` on the `v1.7.4` patched build; already built into `v1.7.5` upstream)
 - `EXL3_DFLASH2_TREE=16` (enable lossless 16-node speculative tree verification; `0` uses standard 16-token chain; `./scripts/serve.sh` defaults to `16` when running a patched build and is safely ignored by stock wheels)
 - `EXL3_DFLASH2_TREE_TEMP=1.65` (optional tree-branching temperature, defaults to `1.65` with raw head enabled)
 
 All non-Ampere GPU architectures automatically fall through to stock ExLlamaV3
-GEMM paths while still benefiting from `EXL3_DFLASH2_RAW_HEAD=1` and
-`EXL3_DFLASH2_TREE=16`.
+GEMM paths while still benefiting from `EXL3_DFLASH2_TREE=16`.
 
 Download the pinned snapshots into `./models/`:
 

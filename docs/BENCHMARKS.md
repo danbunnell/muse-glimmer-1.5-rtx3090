@@ -79,7 +79,7 @@ All measurements below used interleaved `C → A → C` controls (`EXL3_REG_M16=
 After saturating `sm_86` HBM bandwidth (~92% peak at `27.2–27.7 ms/step`), we
 targeted **accepted tokens per step (`mean_len`)** across two breakthroughs:
 
-1. **Draft `lm_head` logit-scale fix (`EXL3_DFLASH2_RAW_HEAD=1`, 6-line pure Python patch [`../patches/exllamav3-dflash2-raw-head.patch`](../patches/exllamav3-dflash2-raw-head.patch)):**
+1. **Draft `lm_head` logit-scale fix (merged upstream in [`turboderp-org/exllamav3#803`](https://github.com/turboderp-org/exllamav3/pull/803), included in `v1.7.5`):**
    Muse Glimmer 1.5's target `lm_head` applies `pre_scale = 0.196116` (`1/sqrt(26)`)
    and `softcap = 20.0`. Because `DFlash2Config` left `output_multiplier=1.0`
    and `final_logit_softcapping=0.0`, stock ExLlamaV3 fed 5.1x-shrunk unary
